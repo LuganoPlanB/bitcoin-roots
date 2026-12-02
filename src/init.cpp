@@ -58,6 +58,7 @@
 #include <node/chainstate.h>
 #include <node/chainstatemanager_args.h>
 #include <node/context.h>
+#include <node/electrum.h>
 #include <node/interface_ui.h>
 #include <node/kernel_notifications.h>
 #include <node/mempool_args.h>
@@ -296,6 +297,7 @@ void Interrupt(NodeContext& node)
     InterruptHTTPRPC();
     InterruptRPC();
     InterruptREST();
+    if (node.electrum) node.electrum->Interrupt();
     if (node.tor_controller) {
         node.tor_controller->Interrupt();
     }
@@ -322,6 +324,7 @@ void Shutdown(NodeContext& node)
     util::ThreadRename("shutoff");
     if (node.mempool) node.mempool->AddTransactionsUpdated(1);
 
+    node.electrum.reset();
     StopHTTPRPC();
     StopREST();
     StopRPC();
@@ -789,6 +792,11 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #else
     hidden_args.emplace_back("-daemon");
     hidden_args.emplace_back("-daemonwait");
+#endif
+
+#ifdef ENABLE_ELECTRUM_TESTS
+    // The incomplete Electrum profiles have no user-facing enrollment.
+    hidden_args.emplace_back("-electrumtestport=<port>");
 #endif
 
     // Add the hidden options
@@ -1533,6 +1541,19 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 {
     const ArgsManager& args = *Assert(node.args);
     const CChainParams& chainparams = Params();
+
+#ifdef ENABLE_ELECTRUM_TESTS
+    std::optional<uint16_t> electrum_test_port;
+    if (const auto port{args.GetArg("-electrumtestport")}) {
+        if (chainparams.GetChainType() != ChainType::REGTEST) {
+            return InitError(Untranslated("-electrumtestport can only be used with regtest"));
+        }
+        electrum_test_port = ToIntegral<uint16_t>(*port);
+        if (!electrum_test_port || *electrum_test_port == 0) {
+            return InitError(InvalidPortErrMsg("-electrumtestport", *port));
+        }
+    }
+#endif
 
     auto opt_max_upload = ParseByteUnits(args.GetArg("-maxuploadtarget", DEFAULT_MAX_UPLOAD_TARGET), ByteUnit::M);
     if (!opt_max_upload) {
@@ -2484,6 +2505,14 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }
 
     // ********************************************************* Step 13: finished
+
+#ifdef ENABLE_ELECTRUM_TESTS
+    if (electrum_test_port) {
+        auto server{node::ElectrumServer::StartForTests(*electrum_test_port, chainparams.GetConsensus().hashGenesisBlock.GetHex())};
+        if (!server) return InitError(Untranslated(server.error()));
+        node.electrum = *std::move(server);
+    }
+#endif
 
     // At this point, the RPC is "started", but still in warmup, which means it
     // cannot yet be called. Before we make it callable, we need to make sure

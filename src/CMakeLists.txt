@@ -229,6 +229,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/connection_types.cpp
   node/context.cpp
   node/database_args.cpp
+  node/electrum.cpp
   node/eviction.cpp
   node/interface_ui.cpp
   node/interfaces.cpp
@@ -302,6 +303,9 @@ target_link_libraries(bitcoin_node
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
     $<TARGET_NAME_IF_EXISTS:USDT::headers>
 )
+if(BUILD_TESTS)
+  set_property(SOURCE init.cpp APPEND PROPERTY COMPILE_DEFINITIONS ENABLE_ELECTRUM_TESTS)
+endif()
 if(WITH_EMBEDDED_ASMAP)
   target_compile_definitions(bitcoin_node PRIVATE ENABLE_EMBEDDED_ASMAP=1)
   include(TargetDataSources)
