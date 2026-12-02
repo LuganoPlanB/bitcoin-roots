@@ -18,7 +18,9 @@
 
 namespace node {
 class BlockManager;
-}
+struct NodeContext;
+} // namespace node
+class BaseIndex;
 class CValidationInterface;
 class FakeNodeClock;
 struct TestingSetup;
@@ -62,5 +64,7 @@ public:
 };
 
 std::vector<std::pair<COutPoint, CAmount>> ResetChainmanAndMempool(TestingSetup& setup, FakeNodeClock& node_clock);
+
+void StopIndex(BaseIndex& index, node::NodeContext& node);
 
 #endif // BITCOIN_TEST_UTIL_VALIDATION_H

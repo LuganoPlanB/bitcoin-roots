@@ -36,6 +36,19 @@ BOOST_AUTO_TEST_CASE(default_dbcache_allocation)
     BOOST_CHECK_EQUAL(cache.kernel.coins, 192_MiB);
 }
 
+BOOST_AUTO_TEST_CASE(txoscriptindex_cache_allocation)
+{
+    ArgsManager args;
+    args.ForceSetArg("-dbcache", "100");
+    for (const bool enabled : {false, true}) {
+        args.ForceSetArg("-txoscriptindex", enabled ? "1" : "0");
+        const auto sizes{CalculateCacheSizes(args)};
+        BOOST_CHECK_EQUAL(sizes.index.txoscript_index, enabled ? 5_MiB : 0);
+        BOOST_CHECK_EQUAL(sizes.kernel.block_tree_db + sizes.kernel.coins_db + sizes.kernel.coins,
+                          enabled ? 95_MiB : 100_MiB);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(oversized_dbcache_warning)
 {
     BOOST_CHECK(!ShouldWarnOversizedDbCache(MIN_DBCACHE_BYTES, 1_GiB));
