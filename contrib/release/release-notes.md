@@ -6,11 +6,13 @@ server and shows the Roots revision in the node's peer user agent.
 
 ### Connect an Electrum wallet to your Roots node
 
-On an archival node, enable `electrum=1`, `txindex=1`,
+The listener is off by default. Start Roots with `-electrum=1` to enable
+it or `-electrum=0` to disable it. Restart to change the setting.
+
+On an archival node, set `electrum=1`, `txindex=1`,
 `txoscriptindex=1` and `txospenderindex=1`. Wait for all three indexes
 to catch up, then point the wallet in single-server mode at
 `127.0.0.1:50001`. Use a TCP-mode TLS terminator for remote connections.
-If you leave Electrum disabled, Roots opens no Electrum port.
 
 The server supports Bitcoin Electrum protocol 1.4, 1.4.1, 1.4.2, 1.4.3,
 1.6 and 1.7. [Electrum operator guide](https://github.com/LuganoPlanB/bitcoin-roots/blob/v32.1-roots.4/doc/roots-electrum.md)

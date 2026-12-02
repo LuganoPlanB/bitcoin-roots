@@ -1,6 +1,8 @@
 # Running the Roots Electrum listener
 
-The listener is opt-in. Run an archival node with all three indexes enabled.
+The listener is off by default. Start Roots with `-electrum=1` to enable it
+or `-electrum=0` to disable it. Restart the node to change this setting.
+An enabled listener requires an archival node with all three indexes below.
 It serves Electrum JSON-RPC over TCP at `127.0.0.1:50001` by default. Use
 `-electrumport=<port>` for another local port.
 
@@ -32,9 +34,11 @@ the new script index from the existing blocks. If either other index was
 disabled, allow it to catch up as well. Check the index heights before
 pointing your wallet at the listener.
 
-To keep the service off, omit `electrum` or set `electrum=0`. The
-`txoscriptindex` flag controls the script index independently, and
-`txospenderindex` retains its existing RPC behavior when Electrum is off.
+In `bitcoin.conf`, set `electrum=0` or omit the setting to keep the service
+off. You can leave the indexes enabled so they stay caught up when you
+switch Electrum back on. The `txoscriptindex` flag controls the script
+index independently, and `txospenderindex` retains its existing RPC behavior
+when Electrum is off.
 
 ## Index readiness and block availability
 
