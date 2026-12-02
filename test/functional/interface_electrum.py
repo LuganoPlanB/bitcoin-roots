@@ -1469,6 +1469,114 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                 node.wait_until_stopped(timeout=10)
                 assert_equal(seed_stream.readline(), b"")
 
+    def test_method_profiles(self):
+        self.log.info("E09.profiles: exercise the full Bitcoin method matrix for each version")
+        node = self.nodes[0]
+        self.start_node(0, self.deployment_args)
+        try:
+            wallet = MiniWallet(node, tag_name="electrum-profiles")
+            self.generate(wallet, 104)
+            script = bytes.fromhex("0014" + "31" * 20)
+            amount = 10_000  # The earlier regtest fixtures have crossed several subsidy halvings.
+            funding = wallet.send_to(from_node=node, scriptPubKey=script, amount=amount)
+            [blockhash] = self.generate(wallet, 1)
+            block = node.getblock(blockhash)
+            height = block["height"]
+            txid = funding["txid"]
+            tx_pos = block["tx"].index(txid)
+            output = funding["sent_vout"]
+            genesis_hash = node.getblockhash(0)
+            genesis_header = node.getblockheader(genesis_hash, False)
+            script_history = [history_entry(txid, height)]
+            script_unspent = [unspent(txid, output, height, amount)]
+            balance = {"confirmed": amount, "unconfirmed": 0}
+            status = history_status((txid, height))
+            outpoint = {"funder_height": height}
+            proof_branch = [block["tx"][0]]  # The fixture block has two transactions.
+            assert_equal(tx_pos, 1)
+
+            for profile in ("1.4", "1.4.1", "1.4.2", "1.4.3", "1.6", "1.7"):
+                self.wait_for_history_indexes(include_txindex=True)
+                legacy = profile.startswith("1.4")
+                modern = profile == "1.7"
+                can_unsubscribe = profile in ("1.4.2", "1.4.3", "1.6")
+                fee_info = node.getmempoolinfo()
+                tx = wallet.create_self_transfer(confirmed_only=True)
+                parent, child = wallet.create_self_transfer_chain(chain_length=2, utxo_to_spend=wallet.get_utxo(confirmed_only=True))
+                package = [parent["hex"], child["hex"]]
+
+                with self.session() as (sock, stream):
+                    request_id = 0
+
+                    def check(method, params, expected=None, *, supported=True):
+                        nonlocal request_id
+                        request_id += 1
+                        sock.sendall(frame(dict(PING, method=method, params=params, id=request_id)))
+                        if supported:
+                            assert_equal(json.loads(stream.readline(), parse_float=Decimal), reply(expected, request_id))
+                        else:
+                            read_error(stream, -32601, request_id)
+                        self.log.debug("E09.profile %s %s %s", profile, method, "ok" if supported else "-32601")
+
+                    software = self.negotiate((sock, stream), profile)
+                    assert software.startswith("Bitcoin Roots ")
+                    self.log.debug("E09.profile %s server.version ok", profile)
+
+                    features = {"hosts": {}, "genesis_hash": genesis_hash, "server_version": software,
+                                "protocol_min": "1.4", "protocol_max": "1.7"}
+                    if not modern:
+                        features["hash_function"] = "sha256"
+                    check("server.features", [], features)
+                    check("server.peers.subscribe", [], [])
+                    check("server.add_peer", [{}], False)
+                    check("server.banner", [], "")
+                    check("server.donation_address", [], "")
+                    check("server.ping", [], {"data": ""} if modern else None)
+
+                    check("blockchain.block.header", [0], genesis_header)
+                    header_batch = {"hex": genesis_header} if legacy else {"headers": [genesis_header]}
+                    check("blockchain.block.headers", [0, 1], {"count": 1, "max": 2016, **header_batch})
+                    tip = node.getbestblockhash()
+                    check(HEADER_SUBSCRIBE, [], {"height": node.getblockcount(), "hex": node.getblockheader(tip, False)})
+                    check("blockchain.transaction.get", [txid], funding["hex"])
+                    check("blockchain.transaction.get_merkle", [txid, height],
+                          {"block_height": height, "merkle": proof_branch, "pos": tx_pos})
+                    check("blockchain.transaction.id_from_pos", [height, tx_pos, True],
+                          {"tx_hash": txid, "merkle": proof_branch})
+
+                    script_params = [script_hash(script)]
+                    scriptpubkey_params = [script.hex()]
+                    queries = (("get_balance", balance, balance),
+                               ("get_history", script_history, {"history": script_history}),
+                               ("get_mempool", [], {"history": []}),
+                               ("listunspent", script_unspent, {"utxos": script_unspent}),
+                               ("subscribe", status, status))
+                    for method, hashed, raw in queries:
+                        check(f"blockchain.scripthash.{method}", script_params, hashed, supported=not modern)
+                        check(f"blockchain.scriptpubkey.{method}", scriptpubkey_params, raw, supported=modern)
+                    check("blockchain.scripthash.unsubscribe", script_params, True, supported=can_unsubscribe)
+                    check("blockchain.scriptpubkey.unsubscribe", scriptpubkey_params, True, supported=modern)
+                    outpoint_params = [txid, output, script.hex()]
+                    check("blockchain.outpoint.get_status", outpoint_params, outpoint, supported=modern)
+                    check(OUTPOINT_SUBSCRIBE, outpoint_params, outpoint, supported=modern)
+                    check("blockchain.outpoint.unsubscribe", [txid, output], True, supported=modern)
+
+                    check("blockchain.estimatefee", [2], node.estimatesmartfee(2).get("feerate", -1))
+                    check("blockchain.relayfee", [], fee_info["minrelaytxfee"], supported=legacy)
+                    check("mempool.get_info", [], {key: fee_info[key] for key in
+                          ("mempoolminfee", "minrelaytxfee", "incrementalrelayfee")}, supported=not legacy)
+                    check("mempool.get_fee_histogram", [], [])
+                    check("mempool.recent", [], [], supported=modern)
+                    check("blockchain.transaction.testmempoolaccept", [[tx["hex"]]],
+                          [{"txid": tx["txid"], "wtxid": tx["wtxid"], "allowed": True}], supported=modern)
+                    check("blockchain.transaction.broadcast", [tx["hex"]], tx["txid"])
+                    check("blockchain.transaction.broadcast_package", [package], {"success": True}, supported=not legacy)
+                    assert_equal(set(node.getrawmempool()), {tx["txid"]} if legacy else
+                                 {tx["txid"], parent["txid"], child["txid"]})
+                self.generate(wallet, 1)
+        finally:
+            self.stop_node(0)
+
     def test_tls_termination(self):
         self.log.info("E08.tls: production listener on loopback behind local TLS termination")
         node = self.nodes[0]
@@ -1711,6 +1819,7 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         self.test_subscriptions()
         self.test_index_and_block_availability()
         self.test_peer_discovery()
+        self.test_method_profiles()
         self.test_tls_termination()
         self.test_session_limits()
         self.test_subscription_budget()

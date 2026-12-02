@@ -54,9 +54,11 @@ class RootsRegressionTest(unittest.TestCase):
             'p2p_filter.py', 'p2p_invalid_messages.py', 'rpc_net.py',
             'p2p_permissions.py', 'p2p_addr_relay.py', 'p2p_getaddr_caching.py',
             'p2p_roots_controls.py', 'rpc_getblockfrompeer.py', 'p2p_compactblocks_extratxs.py',
+            'interface_electrum.py',
         }
         for path in ['src/net.cpp', 'src/net_permissions.cpp', 'src/net_permissions.h',
-                     'src/net_processing.cpp', 'src/protocol.h',
+                     'src/net_processing.cpp', 'src/protocol.h', 'src/node/electrum.cpp',
+                     'src/node/electrum_history.h', 'src/node/electrum_peers.cpp',
                      *('test/functional/' + name for name in expected)]:
             with self.subTest(path=path):
                 plan = MODULE.selection([path], 'fast')
@@ -77,7 +79,7 @@ class RootsRegressionTest(unittest.TestCase):
     def test_fallback_retains_all_groups_and_documented_counts(self):
         plan = MODULE.selection(None, 'fast')
         self.assertEqual(plan['groups'], ['message', 'mining', 'net', 'policy', 'runtime', 'wallet'])
-        self.assertEqual(len(plan['functional']), 31)
+        self.assertEqual(len(plan['functional']), 32)
         self.assertEqual(len(plan['fuzz']), 10)
         self.assertEqual(plan['budgets']['functional'], 900)
 

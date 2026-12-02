@@ -18,6 +18,24 @@ Local programs that can connect can query it and submit transactions under the
 node's configured admission and relay policy. On a shared machine, use a network
 namespace or equivalent local access controls to restrict who can reach the port.
 
+The Bitcoin protocol profiles are 1.4, 1.4.1, 1.4.2, 1.4.3, 1.6, and 1.7.
+Electrum 4.0.9 and 4.8.2 negotiate 1.4 and 1.6 respectively in single-server
+mode. See the [method matrix](roots-electrum-compatibility.md#bitcoin-method-matrix)
+for the methods and wire responses available in each profile.
+
+## Upgrade from 32.1-roots.3
+
+Stop the old daemon before starting the new one on the same data directory.
+An existing archival node can reuse its blocks, chainstate, and enabled
+transaction and spender indexes. Start with the settings above to build
+the new script index from the existing blocks. If either other index was
+disabled, allow it to catch up as well. Check the index heights before
+pointing your wallet at the listener.
+
+To keep the service off, omit `electrum` or set `electrum=0`. The
+`txoscriptindex` flag controls the script index independently, and
+`txospenderindex` retains its existing RPC behavior when Electrum is off.
+
 ## Index readiness and block availability
 
 The script index locates outputs, the spender index completes their history,
@@ -83,7 +101,7 @@ TLS encrypts traffic between the wallet and terminator. The terminator and
 its operator can see both connection metadata and Electrum requests, which
 can reveal wallet activity.
 
-To run the local TLS wallet test, set `ROOTS_ELECTRUM_TEST_CLIENT` to the
+To run the optional local TLS wallet smoke test, set `ROOTS_ELECTRUM_TEST_CLIENT` to the
 unmodified Electrum 4.8.2 executable and run `interface_electrum.py` through
 the functional runner with OpenSSL on PATH. The test uses an ephemeral
 certificate, pins it in the wallet and checks regtest header synchronization

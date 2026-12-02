@@ -1,7 +1,7 @@
 # Bitcoin Roots v32.1 preservation contracts
 
-This is the unpublished `v32.1-roots.2` candidate, extending published
-[v32.1-roots.1](https://github.com/LuganoPlanB/bitcoin-roots/releases/tag/untagged-3450aebe1f5e3a73703b)
+This is the unpublished `v32.1-roots.4` candidate, extending published
+[v32.1-roots.3](https://github.com/LuganoPlanB/bitcoin-roots/releases/tag/v32.1-roots.3)
 on Core v32.1 (`f0de87f040621468b956f01f526a43a010310501`). The
 [port review](roots-v32-port-review.md) accounts for the full released v31
 series through roots.6, main-only differences, source credits and verification
@@ -24,6 +24,10 @@ Qt >=6.2; Qt5 and libevent support are not restored. v32 uses native HTTP,
 descriptor wallets with SQLite, native IPC and cluster/graph algorithms.
 Optional dependencies and platform execution gaps are recorded in the
 [build guide](roots-build-portability.md) and [CI policy](../ci/README.md).
+
+The [Electrum listener](roots-electrum.md) is available on archival nodes
+with transaction, script and spender indexes. It is off by default and
+listens on loopback when enabled.
 
 Keep native v32 interfaces and defaults unless a documented Roots contract
 changes them. Wallet sends use PSBT v2 by default and recognize loaded PSBT

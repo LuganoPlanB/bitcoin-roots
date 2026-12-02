@@ -1,9 +1,26 @@
-This release builds directly on the official Bitcoin Core v32.1 commit
-`f0de87f040621468b956f01f526a43a010310501`. You can now see which Roots
-revision a peer is running. It also carries forward the faster Linux resync
-and static headless packages introduced in v32.1-roots.3.
+Bitcoin Roots 32.1-roots.4 builds on the official Bitcoin Core v32.1 commit
+`f0de87f040621468b956f01f526a43a010310501`. It adds an opt-in Electrum
+server and shows the Roots revision in the node's peer user agent.
 
 ## Changes since v32.1-roots.3
+
+### Connect an Electrum wallet to your Roots node
+
+On an archival node, enable `electrum=1`, `txindex=1`,
+`txospenderindex=1`, and `txoscriptindex=1`. The new script index scans
+existing blocks to build wallet history. Wait for all three indexes to
+catch up before restoring or syncing a wallet. With Electrum disabled,
+the node opens no Electrum port and the script index remains optional.
+
+The server listens on `127.0.0.1:50001` by default. Configure a wallet
+in single-server mode to use that endpoint. Remote connections can use
+a TCP-mode TLS terminator forwarding to the loopback listener. The
+server supports Bitcoin Electrum protocol 1.4, 1.4.1, 1.4.2, 1.4.3,
+1.6, and 1.7, including transaction history, proofs, subscriptions and
+broadcasting under the node's configured admission policy.
+
+See the [Electrum operator guide](https://github.com/LuganoPlanB/bitcoin-roots/blob/v32.1-roots.4/doc/roots-electrum.md) for
+upgrade steps, index readiness, remote setup, and session limits.
 
 ### See the Roots revision in the node’s user agent
 

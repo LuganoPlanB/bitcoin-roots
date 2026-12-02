@@ -17,7 +17,7 @@ Unsafe or unassembled packages fail before upload or final preparation. No
 prior binary is substituted for a fresh build.
 
 The current candidate targets Core v32.1 and the future
-`v32.1-roots.3` name, appending to the published Roots.2 history.
+`v32.1-roots.4` name, appending to the published Roots.3 history.
 Source/tag checks derive `roots/32.1` and `v32.1`
 from that name; an absent future name may be checked only offline or in an
 explicitly requested disposable rehearsal. Tag presence does not establish

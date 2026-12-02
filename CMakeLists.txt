@@ -82,7 +82,7 @@ if(DEFINED CLIENT_VERSION_TAG)
   string(REGEX REPLACE "^v" "" CLIENT_VERSION_STRING "${CLIENT_VERSION_TAG}")
 else()
   # Product version for this unpublished candidate; publication is separate.
-  string(APPEND CLIENT_VERSION_STRING "-roots.3")
+  string(APPEND CLIENT_VERSION_STRING "-roots.4")
 endif()
 string(REGEX MATCH "-roots\\.[0-9]+$" ROOTS_UA_SUFFIX "${CLIENT_VERSION_STRING}")
 

@@ -17,12 +17,15 @@ enabled service. L8 defines readiness and missing-data errors.
 | [Electrum 4.0.9](https://github.com/spesmilo/electrum/blob/ae15bccb8192532afc4908b43f68797cd6239fd6/electrum/version.py) | `ae15bccb8192532afc4908b43f68797cd6239fd6`; unmodified client requesting exactly `1.4`. |
 | [Electrum 4.8.2](https://github.com/spesmilo/electrum/blob/39cab571526b8304864c18e0e7d7fe034054a0ab/electrum/version.py) | `39cab571526b8304864c18e0e7d7fe034054a0ab`; unmodified client range `1.4`–`1.6`. |
 | [ElectrumX Bitcoin reference](https://github.com/spesmilo/electrumx/blob/b267f3c5ff72f5645bfb40f1da1b7508bf7a6883/src/electrumx/server/session.py) | `b267f3c5ff72f5645bfb40f1da1b7508bf7a6883`; Bitcoin session supports `1.4`–`1.7.0`; also pin its mempool, hash and Merkle modules. Altcoin subclasses are excluded. |
-| Roots matrix driver v1 | Standard-library `compatibility-check.py`, SHA256 `a8ad7ce0a7548e571bf643f6079b2881be4497ec09771d65664670c39621310e`; retained with L1 evidence, including fetched source/blob receipts. It includes a socket mode for `1.7` negotiation and changed response shapes. Only its offline reference checks were executed; socket mode and full server conformance remain future L3–L9 gates. Promote the necessary fixtures into the owning functional tests before relying on them for release. |
+| Roots matrix driver v1 | Standard-library `compatibility-check.py`, SHA256 `a8ad7ce0a7548e571bf643f6079b2881be4497ec09771d65664670c39621310e`; retained with L1 evidence, including fetched source/blob receipts. L9 ran both the offline checks and its six live 1.7 requests. |
 
-L9 runs both pinned wallets unmodified in single-server controlled regtest,
-over TCP and through configured TLS termination. The pinned driver covers `1.7`
-where these wallets cannot negotiate it. Client source pins are not installed
-wallet or live interoperability results.
+L9 ran both pinned wallets unmodified in single-server mode on controlled
+regtest over TCP and through configured TLS termination. Both restored old
+receives and spends, verified Merkle proofs, recovered after a reorg, and
+broadcast new spends. Electrum 4.0.9 negotiated protocol 1.4 and TLS 1.2,
+and 4.8.2 negotiated protocol 1.6 and TLS 1.3. The dependency-free
+`interface_electrum.py` functional test checks all 36 Bitcoin methods
+across the six advertised profiles independently of those wallet runs.
 
 ## Version, transport and error rules
 
@@ -65,11 +68,11 @@ The JSON-RPC 1.0 envelope retains its corresponding result/error/ID conventions.
 ## Bitcoin method matrix
 
 Version ranges below include only the defined versions above. Owners are Org
-milestones, not a second implementation plan: L3 framing, L4 histories, L5
-chain/transactions/fees, L6 subscriptions, L7 `1.7`, L8 deployment. Each named
-check is a required future socket/functional test; common framing/error checks
-apply to every row. The L1 offline checks listed later establish reference
-vectors and matrix coverage, not these future server results.
+milestones: L3 framing, L4 histories, L5 chain/transactions/fees, L6
+subscriptions, L7 `1.7`, L8 deployment. Common framing and error checks
+apply to each row. The functional test exercises the named checks and
+`E09.profiles` verifies method availability and response shapes for every
+advertised version.
 
 | Method | Versions | Owner; named check | Response and method-specific contract |
 | --- | --- | --- | --- |
@@ -204,16 +207,19 @@ Roots tests, before advertising support.
 
 ## Loads and numeric acceptance budgets fixed before measurement
 
-L9 pins the exact mainnet block hash/height, UTXO/index state, workload seed,
-candidate/build/binary identities and hardware before collecting data. Use
-4 dedicated vCPU, 16 GiB RAM and local NVMe with archival block capacity; report
-other hardware separately. Warm means repeat the identical query after one
+For the release-candidate mainnet measurements, pin the exact block hash/height,
+UTXO/index state, workload seed, candidate/build/binary identities and hardware
+before collecting data. Use 4 dedicated vCPU, 16 GiB RAM and local NVMe with
+archival block capacity. Report other hardware separately. Warm means repeat the
+identical query after one
 untimed read. Cold means fresh service/application caches, not an unperformed
 OS cache drop. Keep the same node/background load and indexes for comparisons.
 Budgets below are targets, not measurements; changing them after observing a
 failure requires a reviewed contract revision.
-Required gates are `E08.limits`, `E09.mainnet_load`, `E09.reorg_load` and
-`E09.index_cost`; retain every failed load/profile, not just aggregate averages.
+`E08.limits` remains part of local verification. Run `E09.mainnet_load`,
+`E09.reorg_load` and `E09.index_cost` on the release candidate.
+Those mainnet measurements remain unverified. Retain every failed
+load/profile alongside the aggregate results.
 
 | Profile | Fixed load | Acceptance budget |
 | --- | --- | --- |
@@ -226,5 +232,6 @@ The frame/response limits must still permit 1.7 ping padding of at least 8000000
 hex characters (largest consensus-valid serialized transaction), plus JSON
 overhead; do not lower ping limits below the protocol requirement. Resource
 profiles do not relax consensus validation, node RPC access controls or wallet
-boundaries. Availability, saturation, TLS and long-run measurements belong to
-L8/L9; baseline source tests do not establish these budgets are met.
+boundaries. Local verification covers availability, saturation and TLS.
+Synthetic load and reorg results apply to the regtest workload. Mainnet
+qualification remains pending the release-candidate measurements.
