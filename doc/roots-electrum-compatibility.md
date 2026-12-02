@@ -121,6 +121,29 @@ binary hashes with double-SHA256 and the supplied position bits. Checkpoint
 roots include headers 0 through cp_height; odd Merkle layers duplicate the last
 hash (`E04.status`, `E05.endianness`, `E05.header_proof`, `E05.odd_merkle`).
 
+The regtest listener owns the subscriptions, socket output and last delivered
+values on one thread. Subscription event callbacks only advance change counters. A tip
+change invalidates header and script subscriptions. Mempool admission or
+removal invalidates script subscriptions. A replacement emits both mempool
+events, and a block connection covers mined removals. Script invalidation is
+conservative so that spends and changes to an unconfirmed transaction's
+parents are included. Repeated events use the same fixed-size counters, and
+the listener rotates through scripts when a client can accept output.
+
+The listener samples a change counter before reading an initial value and
+queues the reply before any notification. Later script reads wait for a
+validation-queue marker for the sampled chain view and require both history
+indexes to cover that view. The listener polls the marker and retries a
+superseded view or a syncing index. The chain snapshot takes `cs_main`; the
+shared history backend also takes the mempool lock after `cs_main` when
+capturing live data. The marker, history disk reads, status hashing and socket
+writes are outside these locks. Header progress is independent of index
+readiness. Notifications carry changes in value and may coalesce intermediate
+states behind a slow reader. A script history that becomes permanently
+unavailable or exceeds its limit closes the session; a new subscribe can
+return the appropriate error. Unsubscribing removes the session's entry before
+its reply and closing the socket releases all its subscriptions.
+
 The optional peer/metadata settings use valid empty/false values above; they do
 not remove mandatory methods. AuxPoW, name resolution and other altcoin methods,
 pre 1.4 address/header methods and Roots management RPCs return method-not-found.

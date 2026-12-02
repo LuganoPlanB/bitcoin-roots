@@ -70,7 +70,11 @@ util::Expected<ScriptHistory, ScriptHistoryError> FindScriptHistory(
     const NodeContext& node, const ScriptHistoryOptions& options,
     const std::function<void()>& interruption_point)
 try {
-    const auto& [script_hashes, scripts, start_height, requested_end_height, asof, include_mempool, include_spending_transactions, require_complete]{options};
+    const auto& [script_hashes, scripts, start_height, requested_end_height, asof, include_mempool, include_spending_transactions, require_complete, wait_for_index_sync]{options};
+    const auto syncing_error{wait_for_index_sync ? ScriptHistoryErrorKind::UNAVAILABLE : ScriptHistoryErrorKind::RETRY};
+    const auto index_synced{[wait_for_index_sync](const BaseIndex& index) {
+        return wait_for_index_sync ? index.BlockUntilSyncedToCurrentChain() : index.GetSummary().synced;
+    }};
     if (!g_txoscriptindex) {
         return Failure(ScriptHistoryErrorKind::UNAVAILABLE, "txoscriptindex is not enabled. Run with -txoscriptindex.");
     }
@@ -80,11 +84,11 @@ try {
     if (require_complete && !g_txospenderindex) {
         return Failure(ScriptHistoryErrorKind::UNAVAILABLE, "txospenderindex is not enabled. Run with -txospenderindex.");
     }
-    if ((asof || require_complete) && !g_txospenderindex->BlockUntilSyncedToCurrentChain()) {
-        return Failure(ScriptHistoryErrorKind::UNAVAILABLE, "txospenderindex is still syncing.");
+    if ((asof || require_complete) && !index_synced(*g_txospenderindex)) {
+        return Failure(syncing_error, "txospenderindex is still syncing.");
     }
     auto& chainman{*CHECK_NONFATAL(node.chainman)};
-    const bool index_ready{g_txoscriptindex->BlockUntilSyncedToCurrentChain()};
+    const bool index_ready{index_synced(*g_txoscriptindex)};
     ScriptHistoryView view;
     {
         LOCK(cs_main);
@@ -109,10 +113,10 @@ try {
         }
         // The script index can still be on the background chain after snapshot validation.
         if (!index_ready || !IndexCovers(*g_txoscriptindex, chainman, *query_block)) {
-            return Failure(ScriptHistoryErrorKind::UNAVAILABLE, "txoscriptindex is still syncing.");
+            return Failure(syncing_error, "txoscriptindex is still syncing.");
         }
         if (require_complete && !IndexCovers(*g_txospenderindex, chainman, *query_block)) {
-            return Failure(ScriptHistoryErrorKind::UNAVAILABLE, "txospenderindex is still syncing.");
+            return Failure(syncing_error, "txospenderindex is still syncing.");
         }
         view = {&chainstate, query_block, chainstate.m_chain.GetReorgCount(), asof != nullptr};
     }
@@ -272,13 +276,13 @@ try {
 
     if (asof || include_spending_transactions) {
         // For any remaining outputs with missing spending txs, look up the spending txs via the txospenderindex.
-        if (!unresolved_outputs.empty() && g_txospenderindex && (asof || g_txospenderindex->BlockUntilSyncedToCurrentChain())) {
+        if (!unresolved_outputs.empty() && g_txospenderindex && (asof || !wait_for_index_sync || g_txospenderindex->BlockUntilSyncedToCurrentChain())) {
             // After a reorg back to the same tip, the index may still have queued rewinds
             // even if its reported tip already matches. Finish those before reading spends.
-            if (node.validation_signals) node.validation_signals->SyncWithValidationInterfaceQueue();
+            if (wait_for_index_sync && node.validation_signals) node.validation_signals->SyncWithValidationInterfaceQueue();
             if (const auto error{view.Check(chainman)}) return util::Unexpected{*error};
             if ((asof || require_complete) && !WITH_LOCK(cs_main, return IndexCovers(*g_txospenderindex, chainman, *query_block))) {
-                return Failure(ScriptHistoryErrorKind::UNAVAILABLE, asof ? "txospenderindex is still syncing to the asof block." : "txospenderindex is still syncing.");
+                return Failure(syncing_error, asof ? "txospenderindex is still syncing to the asof block." : "txospenderindex is still syncing.");
             }
             while (!unresolved_outputs.empty()) {
                 const COutPoint outpoint{unresolved_outputs.begin()->first};

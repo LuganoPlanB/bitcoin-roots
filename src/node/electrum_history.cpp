@@ -37,9 +37,11 @@ bool HistoryOrder(const PositionedEntry& a, const PositionedEntry& b)
 } // namespace
 
 util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
-    const NodeContext& node, const uint256& script_hash)
+    const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync)
 {
-    auto history{FindScriptHistory(node, {.script_hashes = {script_hash}, .require_complete = true})};
+    auto history{FindScriptHistory(node, {.script_hashes = {script_hash},
+                                         .require_complete = true,
+                                         .wait_for_index_sync = wait_for_index_sync})};
     if (!history) return util::Unexpected{std::move(history).error()};
     if (!history->pruned_blocks.empty()) {
         return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::UNAVAILABLE, "Script history block data has been pruned."}};

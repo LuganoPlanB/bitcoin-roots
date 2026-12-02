@@ -26,6 +26,8 @@ VERSION = {"jsonrpc": "2.0", "method": "server.version", "id": "version"}
 MAX_FRAME_SIZE = 16 * 1024 * 1024
 MAX_BATCH_ITEMS = 64
 SCRIPT_METHODS = ("get_history", "get_mempool", "get_balance", "listunspent")
+HEADER_SUBSCRIBE = "blockchain.headers.subscribe"
+SCRIPT_SUBSCRIBE = "blockchain.scripthash.subscribe"
 
 
 def frame(request):
@@ -52,6 +54,15 @@ def script_request(method, params):
 
 def script_hash(script):
     return hashlib.sha256(script).digest()[::-1].hex()
+
+
+def history_status(*entries):
+    return hashlib.sha256("".join(f"{txid}:{height}:" for txid, height in entries).encode("ascii")).hexdigest()
+
+
+def subscription_notification(method, *params, legacy=False):
+    envelope = {"id": None} if legacy else {"jsonrpc": "2.0"}
+    return dict(envelope, method=method, params=list(params))
 
 
 def history_entry(txid, height, fee=None):
@@ -157,7 +168,7 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                 assert_equal(json.loads(stream.readline()), reply(""))
 
             for method in ("stop", "getblockcount", "getwalletinfo", "dumpprivkey", "getscripthistory",
-                           "blockchain.scripthash.subscribe", "blockchain.scriptpubkey.get_history", "server.peers.subscribe"):
+                           "blockchain.scriptpubkey.get_history", "server.peers.subscribe"):
                 sock.sendall(frame(dict(PING, method=method)))
                 read_error(stream, -32601, 0)
             assert_equal(self.nodes[0].getblockcount(), 0)
@@ -303,6 +314,167 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             index: {"synced": True, "best_block_height": height}
             for index in ("txoscriptindex", "txospenderindex")
         })
+
+    @contextmanager
+    def subscription_barrier(self, file_name, log_message, start=None):
+        node = self.nodes[0]
+        path = node.chain_path / file_name
+        try:
+            with node.assert_debug_log([log_message], timeout=5):
+                path.touch(exist_ok=False)
+                if start:
+                    start()
+            yield
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_subscriptions(self):
+        self.log.info("E06.headers, E06.scripthash, E06.unsubscribe: version gates and reply ordering")
+        node = self.nodes[0]
+        call = self.electrum_call
+        self.restart_node(0, ["-listen=0", self.port_arg])
+        with self.session() as client:
+            assert "txoscriptindex" in call(client, "scripthash.subscribe", ["00" * 32], error=2)
+        self.restart_node(0, ["-listen=0", self.port_arg, "-electrumtestbarriers", "-txoscriptindex",
+                              "-txospenderindex", "-persistmempool=0", "-maxmempool=5",
+                              "-maxscriptsize=1000000", "-datacarriersize=1000000"])
+        self.wait_for_history_indexes()
+        source = MiniWallet(node, tag_name="electrum-subscription-source")
+        target = MiniWallet(node, tag_name="electrum-subscription-target")
+        self.generate(source, 182)
+        self.wait_for_history_indexes()
+        watched = script_hash(target.get_output_script())
+
+        def tip():
+            return {"height": node.getblockcount(), "hex": node.getblockheader(node.getbestblockhash(), False)}
+
+        for protocol in (None, "1.4", "1.4.1", "1.4.2", "1.4.3", "1.6"):
+            with self.session() as client:
+                sock, stream = client
+                if protocol is not None:
+                    sock.sendall(frame(dict(VERSION, params=["subscription fixture", protocol])))
+                    assert_equal(json.loads(stream.readline())["result"][1], protocol)
+                assert_equal(call(client, "headers.subscribe", []), tip())
+                call(client, "headers.subscribe", [False], error=-32602)
+                call(client, "scripthash.subscribe", [watched, watched], error=-32602)
+                call(client, "scripthash.subscribe", {"unknown": watched}, error=-32602)
+                assert_equal(call(client, "scripthash.subscribe", {"scripthash": watched}), None)
+                if protocol in (None, "1.4", "1.4.1"):
+                    call(client, "scripthash.unsubscribe", [watched], error=-32601)
+                else:
+                    assert_equal(call(client, "scripthash.unsubscribe", {"scripthash": watched.upper()}), True)
+                    assert_equal(call(client, "scripthash.unsubscribe", [watched]), False)
+
+        def expect_header(stream, *, legacy=False):
+            assert_equal(json.loads(stream.readline()), subscription_notification(HEADER_SUBSCRIBE, tip(), legacy=legacy))
+
+        def expect_status(stream, status, *, spelling=watched):
+            assert_equal(json.loads(stream.readline()), subscription_notification(SCRIPT_SUBSCRIBE, spelling, status))
+
+        def expect_ping(client):
+            sock, stream = client
+            sock.sendall(frame(PING))
+            assert_equal(json.loads(stream.readline()), reply())
+
+        with self.session() as client, self.session() as legacy_client:
+            sock, stream = client
+            legacy_sock, legacy_stream = legacy_client
+            sock.sendall(frame(dict(VERSION, params=["subscription fixture", "1.6"])))
+            assert_equal(json.loads(stream.readline())["result"][1], "1.6")
+            assert_equal(call(client, "headers.subscribe", {}), tip())
+            legacy_sock.sendall(frame({"method": HEADER_SUBSCRIBE, "params": [], "id": 0}))
+            assert_equal(json.loads(legacy_stream.readline()), {"result": tip(), "error": None, "id": 0})
+
+            funding = source.create_self_transfer(confirmed_only=True)["tx"]
+            funding.vout[0].scriptPubKey = target.get_output_script()
+            initial_request = dict(PING, method=SCRIPT_SUBSCRIBE, params=[watched], id="initial")
+            self.log.info("E06.subscribe_race: admit a transaction after capturing the initial status")
+            with self.subscription_barrier("electrum-hold-subscribe", "Electrum test subscription snapshot captured",
+                                           lambda: sock.sendall(frame(initial_request))):
+                funding_id = node.sendrawtransaction(funding.serialize().hex())
+                node.syncwithvalidationinterfacequeue()
+                assert_equal(node.getrawmempool(), [funding_id])
+            assert_equal(json.loads(stream.readline()), reply(None, "initial"))
+            pending_funding = history_status((funding_id, 0))
+            expect_status(stream, pending_funding)
+            assert_equal(call(client, "scripthash.subscribe", [watched.upper()]), pending_funding)
+            expect_ping(client)
+
+            self.log.info("E06.index_lag: headers and requests progress while both history indexes lag")
+            before_height = node.getblockcount()
+            with self.subscription_barrier("electrum-hold-validation", "Electrum test validation queue paused"):
+                self.generateblock(node, source.get_address(), [funding_id], sync_fun=self.no_op)
+                assert_equal(node.getblockcount(), before_height + 1)
+                assert_equal({item["best_block_height"] for item in node.getindexinfo().values()}, {before_height})
+                expect_header(stream)
+                expect_header(legacy_stream, legacy=True)
+                expect_ping(client)
+            self.wait_for_history_indexes()
+            received = (funding_id, node.getblockcount())
+            expect_status(stream, history_status(received), spelling=watched.upper())
+
+            self.log.info("E06.spend_replacement: spends without a matching output, replacement and reorg")
+            target.rescan_utxos()
+            outpoint = target.get_utxo(txid=funding_id)
+
+            def spend_to_source(fee):
+                spend = target.create_self_transfer(utxo_to_spend=outpoint, fee=Decimal(fee))["tx"]
+                spend.vout[0].scriptPubKey = source.get_output_script()
+                return node.sendrawtransaction(spend.serialize().hex())
+
+            spend_id = spend_to_source("0.00000120")
+            expect_status(stream, history_status(received, (spend_id, 0)), spelling=watched.upper())
+            replacement_id = spend_to_source("0.00000200")
+            assert_equal(node.getrawmempool(), [replacement_id])
+            expect_status(stream, history_status(received, (replacement_id, 0)), spelling=watched.upper())
+
+            mined = self.generateblock(node, source.get_address(), [replacement_id])["hash"]
+            expect_header(stream)
+            expect_status(stream, history_status(received, (replacement_id, node.getblockcount())), spelling=watched.upper())
+            node.invalidateblock(mined)
+            node.syncwithvalidationinterfacequeue()
+            assert_equal(node.getrawmempool(), [replacement_id])
+            expect_header(stream)
+            expect_status(stream, history_status(received, (replacement_id, 0)), spelling=watched.upper())
+
+            self.log.info("E06.eviction: size-limit eviction removes the spending match")
+            # Use mature outputs from the early proof fixture to pay for the
+            # large transactions regardless of the current regtest subsidy.
+            filler_wallet = MiniWallet(node, tag_name="electrum-tx-proof")
+            for _ in range(80):
+                filler = filler_wallet.create_self_transfer(confirmed_only=True, fee_rate=Decimal("0.00002500"), target_vsize=80_000)
+                node.sendrawtransaction(filler["hex"])
+                if replacement_id not in node.getrawmempool():
+                    break
+            else:
+                raise AssertionError("Mempool size limit did not evict the subscribed spend")
+            assert node.getmempoolinfo()["mempoolminfee"] > node.getmempoolinfo()["minrelaytxfee"]
+            expect_status(stream, history_status(received), spelling=watched.upper())
+
+            self.log.info("E06.unsubscribe and E06.reconnect: isolate session state and recover the tip")
+            with self.session() as observer:
+                assert_equal(call(observer, "scripthash.subscribe", [watched]), history_status(received))
+                assert_equal(call(client, "scripthash.unsubscribe", [watched]), True)
+                assert_equal(call(client, "scripthash.unsubscribe", [watched]), False)
+                final_id = spend_to_source("0.00010000")
+                expect_status(observer[1], history_status(received, (final_id, 0)))
+                expect_ping(client)
+
+        with self.session() as client:
+            assert_equal(call(client, "headers.subscribe", []), tip())
+            assert_equal(call(client, "scripthash.subscribe", [watched]), history_status(received, (final_id, 0)))
+            expect_ping(client)
+
+            self.log.info("E06.shutdown: stop with active subscriptions and a pending index fence")
+            with self.subscription_barrier("electrum-hold-validation", "Electrum test validation queue paused"):
+                self.generateblock(node, source.get_address(), [final_id], sync_fun=self.no_op)
+                expect_header(client[1])
+                expect_ping(client)
+                node.stop_node(wait_until_stopped=False)
+                node.wait_until_stopped(timeout=10)
+                assert_equal(client[1].read(1), b"")
+        assert_raises(ConnectionRefusedError, socket.create_connection, self.address, 5)
+        self.start_node(0, ["-listen=0", self.port_arg, "-fastprune"])
 
     def test_script_queries(self):
         self.log.info("E04.history/mempool/balance/utxos: indexed receives, spends, reorg and expiry")
@@ -835,6 +1007,7 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         self.test_transaction_submission()
         self.test_script_queries()
         self.test_history_limits()
+        self.test_subscriptions()
         self.test_pruned_chain_queries()
         self.test_shutdown()
 

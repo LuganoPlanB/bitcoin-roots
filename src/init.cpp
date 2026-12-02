@@ -797,6 +797,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #ifdef ENABLE_ELECTRUM_TESTS
     // The incomplete Electrum profiles have no user-facing enrollment.
     hidden_args.emplace_back("-electrumtestport=<port>");
+    hidden_args.emplace_back("-electrumtestbarriers");
 #endif
 
     // Add the hidden options

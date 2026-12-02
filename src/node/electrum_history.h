@@ -35,7 +35,7 @@ struct ElectrumScriptHistory {
 };
 
 util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
-    const NodeContext& node, const uint256& script_hash);
+    const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync = true);
 
 /** Hash the same ordered entries used by get_history, or return null if empty. */
 std::optional<std::string> ElectrumHistoryStatus(std::span<const ElectrumHistoryEntry> history);

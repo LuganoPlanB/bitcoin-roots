@@ -14,6 +14,7 @@
 #include <thread>
 
 class Sock;
+class ValidationSignals;
 
 namespace node {
 struct NodeContext;
@@ -29,10 +30,13 @@ public:
     void Interrupt();
 
 private:
+    class SubscriptionEvents;
     ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, NodeContext& node);
     void Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, NodeContext& node) const;
 
-    std::atomic<bool> m_interrupted{false};
+    std::shared_ptr<std::atomic<bool>> m_interrupted{std::make_shared<std::atomic<bool>>(false)};
+    ValidationSignals& m_validation_signals;
+    std::shared_ptr<SubscriptionEvents> m_events;
     std::thread m_thread;
 };
 

@@ -7,11 +7,13 @@
 #include <chain.h>
 #include <clientversion.h>
 #include <compat/compat.h>
+#include <common/args.h>
 #include <common/messages.h>
 #include <consensus/merkle.h>
 #include <core_io.h>
 #include <index/txindex.h>
 #include <kernel/chainparams.h>
+#include <kernel/types.h>
 #include <logging.h>
 #include <netbase.h>
 #include <node/context.h>
@@ -28,6 +30,7 @@
 #include <txmempool.h>
 #include <univalue.h>
 #include <util/fees.h>
+#include <util/fs.h>
 #include <util/sock.h>
 #include <util/strencodings.h>
 #include <util/thread.h>
@@ -36,11 +39,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <iterator>
 #include <map>
@@ -53,14 +58,56 @@
 #include <vector>
 
 namespace node {
+
+// Validation owns callback delivery. These coalesced counters carry no node,
+// socket or server references, so an in-flight callback can safely outlive
+// listener unregistration. Block changes can affect both subscription kinds.
+class ElectrumServer::SubscriptionEvents final : public CValidationInterface
+{
+public:
+    uint64_t ChainRevision() const { return m_chain_revision.load(std::memory_order_relaxed); }
+    uint64_t ScriptRevision() const { return m_script_revision.load(std::memory_order_relaxed); }
+
+private:
+    void ChainChanged()
+    {
+        m_chain_revision.fetch_add(1, std::memory_order_relaxed);
+        m_script_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void ActiveTipChange(const CBlockIndex&, bool) override { ChainChanged(); }
+    void BlockConnected(const kernel::ChainstateRole& role, const std::shared_ptr<const CBlock>&, const CBlockIndex*) override
+    {
+        if (!role.historical) ChainChanged();
+    }
+    void BlockDisconnected(const std::shared_ptr<const CBlock>&, const CBlockIndex*) override { ChainChanged(); }
+    void TransactionAddedToMempool(const NewMempoolTransactionInfo&, uint64_t) override
+    {
+        m_script_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+    void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t) override
+    {
+        m_script_revision.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // The counters are invalidation hints. The listener reads the actual
+    // chain and mempool state through the existing locked snapshot paths.
+    std::atomic<uint64_t> m_chain_revision{0};
+    std::atomic<uint64_t> m_script_revision{0};
+};
+
 namespace {
 
 constexpr size_t MAX_FRAME_SIZE{16 * 1024 * 1024};
 constexpr size_t MAX_BATCH_ITEMS{64};
 constexpr size_t MAX_TEST_SESSIONS{8};
+constexpr size_t MAX_SCRIPT_SUBSCRIPTIONS{2'000};
 constexpr int MAX_HEADERS{2016};
 constexpr auto POLL_INTERVAL{std::chrono::milliseconds{100}};
 constexpr int SOCKET_OPTION_TRUE{1};
+constexpr std::array<uint32_t, 3> UNSUBSCRIBE_SINCE{1, 4, 2};
+constexpr std::string_view HEADERS_SUBSCRIBE{"blockchain.headers.subscribe"};
+constexpr std::string_view SCRIPTHASH_SUBSCRIBE{"blockchain.scripthash.subscribe"};
 
 using Version = std::vector<uint32_t>;
 struct ProtocolVersion {
@@ -81,8 +128,9 @@ enum class Method {
     VERSION, FEATURES, EMPTY_STRING, PING, HISTORY, MEMPOOL, BALANCE, UNSPENT,
     HEADER, HEADERS, TRANSACTION, TX_MERKLE, TX_POSITION, BROADCAST, BROADCAST_PACKAGE,
     ESTIMATE_FEE, RELAY_FEE, MEMPOOL_INFO, FEE_HISTOGRAM,
+    SUBSCRIBE_HEADERS, SUBSCRIBE_SCRIPT, UNSUBSCRIBE_SCRIPT,
 };
-enum class Availability { ALL, BEFORE_1_6, SINCE_1_6 };
+enum class Availability { ALL, BEFORE_1_6, SINCE_1_6, SINCE_1_4_2 };
 struct MethodEntry {
     std::string_view name;
     Method handler;
@@ -100,8 +148,11 @@ constexpr std::array METHODS{
     MethodEntry{"blockchain.scripthash.get_mempool", Method::MEMPOOL, true},
     MethodEntry{"blockchain.scripthash.get_balance", Method::BALANCE, true},
     MethodEntry{"blockchain.scripthash.listunspent", Method::UNSPENT, true},
+    MethodEntry{SCRIPTHASH_SUBSCRIBE, Method::SUBSCRIBE_SCRIPT, true},
+    MethodEntry{"blockchain.scripthash.unsubscribe", Method::UNSUBSCRIBE_SCRIPT, true, Availability::SINCE_1_4_2},
     MethodEntry{"blockchain.block.header", Method::HEADER, true},
     MethodEntry{"blockchain.block.headers", Method::HEADERS, true},
+    MethodEntry{HEADERS_SUBSCRIBE, Method::SUBSCRIBE_HEADERS},
     MethodEntry{"blockchain.transaction.get", Method::TRANSACTION, true},
     MethodEntry{"blockchain.transaction.get_merkle", Method::TX_MERKLE, true},
     MethodEntry{"blockchain.transaction.id_from_pos", Method::TX_POSITION, true},
@@ -142,13 +193,18 @@ UniValue ErrorReply(int code, const char* message, const UniValue& id = NullUniV
     return JSONRPCReplyObj(NullUniValue, JSONRPCError(code, message), id, version);
 }
 
-UniValue ScriptHashResult(Method method, const UniValue& params, const NodeContext& node)
+std::pair<uint256, std::string> ReadScriptHash(const UniValue& params)
 {
     const auto& argument{params.isObject() ? params["scripthash"] : params[0]};
     const auto script_hash{params.size() == 1 && argument.isStr() ? uint256::FromHex(argument.get_str()) : std::nullopt};
     if (!script_hash) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a 32-byte hexadecimal scripthash");
+    return {*script_hash, argument.get_str()};
+}
 
-    const auto history{ReadElectrumScriptHistory(node, *script_hash)};
+UniValue ScriptHashResult(Method method, const UniValue& params, const NodeContext& node)
+{
+    const auto [script_hash, spelling]{ReadScriptHash(params)};
+    const auto history{ReadElectrumScriptHistory(node, script_hash)};
     if (!history) {
         const int code{history.error().kind == ScriptHistoryErrorKind::LIMIT ? 1 : 2};
         throw JSONRPCError(code, history.error().message);
@@ -524,24 +580,258 @@ UniValue FeeHistogram(const CTxMemPool& pool)
     return result;
 }
 
+ScriptHistoryView ActiveHistoryView(const ChainstateManager& chainman)
+{
+    LOCK(cs_main);
+    const auto& chainstate{chainman.ActiveChainstate()};
+    return {&chainstate, chainstate.m_chain.Tip(), chainstate.m_chain.GetReorgCount(), /*historical=*/false};
+}
+
+UniValue HeaderStatus(const CBlockIndex& index)
+{
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("hex", HexStr(DataStream{} << index.GetBlockHeader()));
+    result.pushKV("height", index.nHeight);
+    return result;
+}
+
+UniValue ScriptStatus(const std::optional<std::string>& status)
+{
+    return status ? UniValue{*status} : NullUniValue;
+}
+
+UniValue SubscriptionNotification(std::string_view method, UniValue params, JSONRPCVersion version)
+{
+    UniValue result{UniValue::VOBJ};
+    if (version == JSONRPCVersion::V2) {
+        result.pushKV("jsonrpc", "2.0");
+    } else {
+        result.pushKV("id", NullUniValue);
+    }
+    result.pushKV("method", std::string{method});
+    result.pushKV("params", std::move(params));
+    return result;
+}
+
+bool SameView(const ScriptHistoryView& first, const ScriptHistoryView& second)
+{
+    return first.chainstate == second.chainstate && first.block == second.block && first.reorg_count == second.reorg_count;
+}
+
+// For each active-chain view, give the indexes a chance to process all the
+// validation events queued before that view was sampled. Both an already
+// matching index tip and an index tip above the active tip can still have
+// callbacks pending. There is at most one marker in flight, with independent
+// lifetime, and the socket loop never waits for it.
+class HistoryFence
+{
+public:
+    bool Ready(ValidationSignals& signals, const ScriptHistoryView& view)
+    {
+        if (m_pending && m_pending->done->load()) {
+            m_ready = m_pending->view;
+            m_pending.reset();
+        }
+        if (m_ready && SameView(*m_ready, view)) return true;
+        if (!m_pending) {
+            m_pending.emplace(view, std::make_shared<std::atomic<bool>>(false));
+            signals.CallFunctionInValidationInterfaceQueue([done = m_pending->done] { *done = true; });
+        }
+        return false;
+    }
+
+private:
+    struct Pending {
+        ScriptHistoryView view;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::optional<Pending> m_pending;
+    std::optional<ScriptHistoryView> m_ready;
+};
+
+// Explicit opt-in under the regtest test listener. Files are observed by
+// the listener only. The validation-queue pause owns its release state and
+// has a deadline even if the fixture or listener exits.
+class TestBarriers
+{
+public:
+    TestBarriers(const ArgsManager& args, std::shared_ptr<const std::atomic<bool>> interrupted)
+        : m_directory{args.GetBoolArg("-electrumtestbarriers", false) ? args.GetDataDirNet() : fs::path{}},
+          m_interrupted{std::move(interrupted)} {}
+
+    ~TestBarriers() { ReleaseValidation(); }
+
+    void AfterInitialStatus() const
+    {
+        if (!Held("electrum-hold-subscribe")) return;
+        LogInfo("Electrum test subscription snapshot captured");
+        const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{20}};
+        while (!*m_interrupted && std::chrono::steady_clock::now() < deadline && Held("electrum-hold-subscribe")) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+    }
+
+    void PollValidation(ValidationSignals& signals)
+    {
+        if (!Held("electrum-hold-validation")) {
+            ReleaseValidation();
+        } else if (!m_pause) {
+            m_pause = std::make_shared<Pause>();
+            signals.CallFunctionInValidationInterfaceQueue([pause = m_pause, interrupted = m_interrupted] {
+                auto released{pause->released.get_future()};
+                const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{20}};
+                pause->entered = true;
+                while (!*interrupted && std::chrono::steady_clock::now() < deadline &&
+                       released.wait_for(std::chrono::milliseconds{5}) != std::future_status::ready) {
+                }
+            });
+        } else if (m_pause->entered.exchange(false)) {
+            LogInfo("Electrum test validation queue paused");
+        }
+    }
+
+private:
+    struct Pause {
+        std::promise<void> released;
+        std::atomic<bool> entered{false};
+    };
+
+    bool Held(const char* name) const
+    {
+        std::error_code error;
+        return !m_directory.empty() && fs::exists(fs::status(m_directory / name, error));
+    }
+
+    void ReleaseValidation()
+    {
+        if (m_pause) m_pause->released.set_value();
+        m_pause.reset();
+    }
+
+    const fs::path m_directory;
+    const std::shared_ptr<const std::atomic<bool>> m_interrupted;
+    std::shared_ptr<Pause> m_pause;
+};
+
 class Session
 {
 public:
-    explicit Session(NodeContext& node) : m_node{node} {}
+    Session(NodeContext& node, const TestBarriers& test_barriers) : m_node{node}, m_test_barriers{test_barriers} {}
     /** A null return means no response, including notification-only batches. */
-    UniValue Process(std::string_view frame, const std::string& genesis_hash);
+    UniValue Process(std::string_view frame, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision);
     bool Closing() const { return m_closing; }
+    UniValue RefreshHeader(const CBlockIndex* tip, uint64_t revision);
+    bool ScriptsDirty(uint64_t revision) const;
+    /** Evaluate at most one script per turn. A transient failure leaves it dirty. */
+    bool RefreshScript(const ScriptHistoryView& view, uint64_t revision, UniValue& notification);
 
 private:
-    UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash);
+    UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision);
     UniValue Negotiate(const UniValue& params, bool first_message);
+    UniValue SubscribeScript(const UniValue& params, JSONRPCVersion version, uint64_t revision);
+
+    struct HeaderSubscription {
+        const CBlockIndex* tip;
+        JSONRPCVersion version;
+        uint64_t revision;
+    };
+    struct ScriptSubscription {
+        std::string spelling;
+        std::optional<std::string> status;
+        JSONRPCVersion version;
+        uint64_t revision;
+    };
 
     NodeContext& m_node;
+    const TestBarriers& m_test_barriers;
+    std::optional<HeaderSubscription> m_header;
+    std::map<uint256, ScriptSubscription> m_scripts;
+    uint256 m_last_script;
+    std::optional<uint64_t> m_settled_script_revision;
     bool m_protocol_1_6{false};
+    bool m_protocol_1_4_2_or_later{false};
     bool m_first_message{true};
     bool m_version_requested{false};
     bool m_closing{false};
 };
+
+UniValue Session::RefreshHeader(const CBlockIndex* tip, uint64_t revision)
+{
+    if (!m_header || m_header->revision == revision || !tip) return NullUniValue;
+    m_header->revision = revision;
+    if (std::exchange(m_header->tip, tip) == tip) return NullUniValue;
+    UniValue params{UniValue::VARR};
+    params.push_back(HeaderStatus(*tip));
+    return SubscriptionNotification(HEADERS_SUBSCRIBE, std::move(params), m_header->version);
+}
+
+bool Session::ScriptsDirty(uint64_t revision) const
+{
+    return !m_scripts.empty() && m_settled_script_revision != revision;
+}
+
+UniValue Session::SubscribeScript(const UniValue& params, JSONRPCVersion version, uint64_t revision)
+{
+    auto [script_hash, spelling]{ReadScriptHash(params)};
+    if (m_scripts.size() == MAX_SCRIPT_SUBSCRIPTIONS && !m_scripts.contains(script_hash)) {
+        throw JSONRPCError(1, "Too many script subscriptions");
+    }
+    const auto history{ReadElectrumScriptHistory(m_node, script_hash)};
+    if (!history) {
+        const int code{history.error().kind == ScriptHistoryErrorKind::LIMIT ? 1 : 2};
+        throw JSONRPCError(code, history.error().message);
+    }
+    auto status{ElectrumHistoryStatus(history->history)};
+    auto result{ScriptStatus(status)};
+    m_test_barriers.AfterInitialStatus();
+    // The revision was sampled before the history read. Any overlapping
+    // event leaves the subscription eligible for another read. Session and
+    // socket processing share a thread, so the reply is queued first.
+    m_scripts.insert_or_assign(script_hash, ScriptSubscription{std::move(spelling), std::move(status), version, revision});
+    return result;
+}
+
+bool Session::RefreshScript(const ScriptHistoryView& view, uint64_t revision, UniValue& notification)
+try
+{
+    auto next{m_scripts.upper_bound(m_last_script)};
+    for (size_t remaining{m_scripts.size()}; remaining > 0; --remaining, ++next) {
+        if (next == m_scripts.end()) next = m_scripts.begin();
+        auto& [hash, subscription]{*next};
+        if (subscription.revision == revision) continue;
+
+        m_last_script = hash;
+        const auto history{ReadElectrumScriptHistory(m_node, hash, /*wait_for_index_sync=*/false)};
+        if (view.Check(*m_node.chainman)) return false;
+        if (!history) {
+            if (history.error().kind != ScriptHistoryErrorKind::RETRY) {
+                // Older profiles have no notification error payload. A
+                // connection close lets the client resubscribe or see the
+                // error on its next request without inventing a status.
+                LogDebug(BCLog::NET, "Electrum subscription failed: %s", history.error().message);
+                m_closing = true;
+            }
+            return false;
+        }
+
+        subscription.revision = revision;
+        auto status{ElectrumHistoryStatus(history->history)};
+        if (status != subscription.status) {
+            subscription.status = std::move(status);
+            UniValue params{UniValue::VARR};
+            params.push_back(subscription.spelling);
+            params.push_back(ScriptStatus(subscription.status));
+            notification = SubscriptionNotification(SCRIPTHASH_SUBSCRIBE, std::move(params), subscription.version);
+        }
+        return true;
+    }
+    m_settled_script_revision = revision;
+    return false;
+} catch (const std::exception& err) {
+    LogError("Electrum subscription failed: %s", err.what());
+    m_closing = true;
+    return false;
+}
 
 const std::string& ServerSoftware()
 {
@@ -598,6 +888,7 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
 
         UniValue result{UniValue::VARR};
         m_protocol_1_6 = it->name == "1.6";
+        m_protocol_1_4_2_or_later = it->components >= UNSUBSCRIBE_SINCE;
         result.push_back(ServerSoftware());
         result.push_back(std::string{it->name});
         return result;
@@ -607,7 +898,7 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
     throw JSONRPCError(RPC_INVALID_PARAMS, "No common Electrum protocol version");
 }
 
-UniValue Session::Request(const UniValue& request, bool first_message, const std::string& genesis_hash)
+UniValue Session::Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision)
 {
     if (!request.isObject()) return ErrorReply(RPC_INVALID_REQUEST, "Request must be an object");
 
@@ -635,7 +926,8 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         const auto handler{std::ranges::find(METHODS, method.get_str(), &MethodEntry::name)};
         if (handler == METHODS.end() ||
             (m_protocol_1_6 && handler->availability == Availability::BEFORE_1_6) ||
-            (!m_protocol_1_6 && handler->availability == Availability::SINCE_1_6)) {
+            (!m_protocol_1_6 && handler->availability == Availability::SINCE_1_6) ||
+            (!m_protocol_1_4_2_or_later && handler->availability == Availability::SINCE_1_4_2)) {
             throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Method not found");
         }
         if (request.exists("params") && !params.isArray() && !(has_version && params.isObject())) {
@@ -694,6 +986,20 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         case Method::FEE_HISTOGRAM:
             if (!notification) result = FeeHistogram(RequireMempool(m_node));
             break;
+        case Method::SUBSCRIBE_HEADERS:
+            if (!notification) {
+                const auto* tip{ActiveHistoryView(*m_node.chainman).block};
+                if (!tip) throw JSONRPCError(2, "Block header is unavailable");
+                result = HeaderStatus(*tip);
+                m_header = HeaderSubscription{tip, version, chain_revision};
+            }
+            break;
+        case Method::SUBSCRIBE_SCRIPT:
+            if (!notification) result = SubscribeScript(params, version, script_revision);
+            break;
+        case Method::UNSUBSCRIBE_SCRIPT:
+            if (!notification) result = UniValue{m_scripts.erase(ReadScriptHash(params).first) != 0};
+            break;
         }
     } catch (UniValue& err) {
         error = std::move(err);
@@ -705,18 +1011,18 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
     return JSONRPCReplyObj(std::move(result), std::move(error), id, version);
 }
 
-UniValue Session::Process(std::string_view frame, const std::string& genesis_hash)
+UniValue Session::Process(std::string_view frame, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision)
 {
     const bool first_message{std::exchange(m_first_message, false)};
     UniValue input;
     if (!input.read(frame)) return ErrorReply(RPC_PARSE_ERROR, "Parse error");
-    if (!input.isArray()) return Request(input, first_message, genesis_hash);
+    if (!input.isArray()) return Request(input, first_message, genesis_hash, chain_revision, script_revision);
     if (input.empty()) return ErrorReply(RPC_INVALID_REQUEST, "Empty batch");
     if (input.size() > MAX_BATCH_ITEMS) return ErrorReply(1, "Too many batch items");
 
     UniValue responses{UniValue::VARR};
     for (const auto& entry : input.getValues()) {
-        auto reply{Request(entry, /*first_message=*/false, genesis_hash)};
+        auto reply{Request(entry, /*first_message=*/false, genesis_hash, chain_revision, script_revision)};
         if (!reply.isNull()) responses.push_back(std::move(reply));
         if (Closing()) break;
     }
@@ -724,7 +1030,17 @@ UniValue Session::Process(std::string_view frame, const std::string& genesis_has
 }
 
 struct Client {
-    explicit Client(NodeContext& node) : session{node} {}
+    Client(NodeContext& node, const TestBarriers& test_barriers) : session{node, test_barriers} {}
+
+    bool Queue(const UniValue& message)
+    {
+        if (message.isNull()) return true;
+        const auto serialized{message.write()};
+        if (serialized.size() >= MAX_FRAME_SIZE - output.size()) return false;
+        output.append(serialized);
+        output.push_back('\n');
+        return true;
+    }
 
     Session session;
     std::string frame;
@@ -732,7 +1048,7 @@ struct Client {
     size_t sent{0};
 };
 
-bool ReadClient(const Sock& sock, Client& client, const std::string& genesis_hash)
+bool ReadClient(const Sock& sock, Client& client, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision)
 {
     std::array<char, 4096> buffer;
     const auto len{sock.Recv(buffer.data(), buffer.size(), 0)};
@@ -746,14 +1062,9 @@ bool ReadClient(const Sock& sock, Client& client, const std::string& genesis_has
         client.frame.append(part);
         if (newline == bytes.npos) return true;
 
-        auto reply{client.session.Process(client.frame, genesis_hash)};
+        auto reply{client.session.Process(client.frame, genesis_hash, chain_revision, script_revision)};
         client.frame.clear();
-        if (!reply.isNull()) {
-            auto response{reply.write()};
-            if (response.size() >= MAX_FRAME_SIZE - client.output.size()) return false;
-            client.output.append(response);
-            client.output.push_back('\n');
-        }
+        if (!client.Queue(reply)) return false;
         if (client.session.Closing()) return !client.output.empty();
         bytes.remove_prefix(newline + 1);
     }
@@ -803,55 +1114,101 @@ util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::Sta
 }
 
 ElectrumServer::ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, NodeContext& node)
-    : m_thread{[this, listener = std::move(listener), genesis_hash = std::move(genesis_hash), &node] {
-          util::TraceThread("electrum", [&] { Run(listener, genesis_hash, node); });
-      }}
+    : m_validation_signals{*Assert(node.validation_signals)},
+      m_events{std::make_shared<SubscriptionEvents>()}
 {
+    m_validation_signals.RegisterSharedValidationInterface(m_events);
+    try {
+        m_thread = std::thread{[this, listener = std::move(listener), genesis_hash = std::move(genesis_hash), &node] {
+            util::TraceThread("electrum", [&] { Run(listener, genesis_hash, node); });
+        }};
+    } catch (...) {
+        m_validation_signals.UnregisterSharedValidationInterface(m_events);
+        throw;
+    }
 }
 
 ElectrumServer::~ElectrumServer()
 {
     Interrupt();
+    m_validation_signals.UnregisterSharedValidationInterface(m_events);
     m_thread.join();
 }
 
 void ElectrumServer::Interrupt()
 {
-    m_interrupted = true;
+    *m_interrupted = true;
 }
 
 void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, NodeContext& node) const
 {
+    // The listener thread owns subscriptions, pending output and all socket
+    // reads/writes. It shares only revision counters with validation.
+    TestBarriers test_barriers{*Assert(node.args), m_interrupted};
     std::unordered_map<std::shared_ptr<const Sock>, Client> clients;
-    while (!m_interrupted) {
+    HistoryFence history_fence;
+    auto poll_interval{POLL_INTERVAL};
+    while (!*m_interrupted) {
         Sock::EventsPerSock events;
         events.try_emplace(listener, Sock::RecvEvent);
         for (const auto& [sock, client] : clients) {
             events.try_emplace(sock, client.output.empty() ? Sock::RecvEvent : Sock::SendEvent);
         }
-        if (!listener->WaitMany(POLL_INTERVAL, events)) {
+        if (!listener->WaitMany(poll_interval, events)) {
             const int error{WSAGetLastError()};
             if (error == WSAEINTR) continue;
             LogError("Electrum test listener failed waiting for sockets: %s", NetworkErrorString(error));
             break;
         }
-        if (m_interrupted) break;
+        if (*m_interrupted) break;
+        poll_interval = POLL_INTERVAL;
+        test_barriers.PollValidation(m_validation_signals);
 
         for (auto it{clients.begin()}; it != clients.end();) {
             auto& [sock, client]{*it};
             const auto occurred{events.at(sock).occurred};
             bool keep{!(occurred & Sock::ErrorEvent)};
-            if (occurred & Sock::RecvEvent) keep = ReadClient(*sock, client, genesis_hash);
-            if (occurred & Sock::SendEvent) keep = WriteClient(*sock, client);
+            if (keep && (occurred & Sock::RecvEvent)) {
+                keep = ReadClient(*sock, client, genesis_hash, m_events->ChainRevision(), m_events->ScriptRevision());
+            }
+            if (keep && (occurred & Sock::SendEvent)) keep = WriteClient(*sock, client);
             it = keep ? std::next(it) : clients.erase(it);
         }
+
+        if (!clients.empty() && !*m_interrupted) {
+            // Sample revisions before their source state so newer events can
+            // always cause a second pass. Capturing the chain takes cs_main;
+            // the fence, history reads and sends all run outside that lock.
+            const auto chain_revision{m_events->ChainRevision()};
+            const auto script_revision{m_events->ScriptRevision()};
+            const auto view{ActiveHistoryView(*node.chainman)};
+            bool history_ready{false};
+            for (auto it{clients.begin()}; it != clients.end() && !*m_interrupted;) {
+                auto& [sock, client]{*it};
+                if (!client.output.empty() || client.session.Closing()) {
+                    ++it;
+                    continue;
+                }
+                // At most one generated notification can wait behind a slow
+                // socket. Other changes coalesce in the subscription revisions.
+                auto notification{client.session.RefreshHeader(view.block, chain_revision)};
+                if (notification.isNull() && client.session.ScriptsDirty(script_revision)) {
+                    history_ready = history_ready || history_fence.Ready(m_validation_signals, view);
+                    if (history_ready && client.session.RefreshScript(view, script_revision, notification)) {
+                        poll_interval = std::chrono::milliseconds{0};
+                    }
+                }
+                it = !client.session.Closing() && client.Queue(notification) ? std::next(it) : clients.erase(it);
+            }
+        }
+
         if (events.at(listener).occurred & Sock::RecvEvent) {
             auto sock{listener->Accept(nullptr, nullptr)};
             if (sock && clients.size() < MAX_TEST_SESSIONS && sock->IsSelectable() && sock->SetNonBlocking()) {
 #ifdef SO_NOSIGPIPE
                 if (sock->SetSockOpt(SOL_SOCKET, SO_NOSIGPIPE, &SOCKET_OPTION_TRUE, sizeof(SOCKET_OPTION_TRUE)) == SOCKET_ERROR) continue;
 #endif
-                clients.try_emplace(std::move(sock), node);
+                clients.try_emplace(std::move(sock), node, test_barriers);
             }
         } else if (events.at(listener).occurred & Sock::ErrorEvent) {
             LogError("Electrum test listen socket closed unexpectedly");

@@ -40,6 +40,9 @@ struct ScriptHistoryOptions {
     bool include_spending_transactions{true};
     // Require complete coverage and attach mempool data for protocol consumers.
     bool require_complete{false};
+    // A caller that has already fenced validation may retry without draining
+    // the queue again if the indexes lose coverage after that fence.
+    bool wait_for_index_sync{true};
 };
 
 struct ScriptHistoryTransaction {
