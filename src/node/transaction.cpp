@@ -3,19 +3,47 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <common/args.h>
 #include <consensus/validation.h>
 #include <index/txindex.h>
 #include <net.h>
+#include <netbase.h>
 #include <net_processing.h>
 #include <node/blockstorage.h>
 #include <node/context.h>
+#include <node/transaction.h>
+#include <node/transaction_submission.h>
 #include <node/types.h>
+#include <tinyformat.h>
 #include <txmempool.h>
 #include <validation.h>
 #include <validationinterface.h>
-#include <node/transaction.h>
+
+#include <algorithm>
 
 namespace node {
+bool ExceedsMaxBurnAmount(std::span<const CTxOut> outputs, CAmount max_burn_amount)
+{
+    return std::ranges::any_of(outputs, [max_burn_amount](const auto& output) {
+        return (output.scriptPubKey.IsUnspendable() || !output.scriptPubKey.HasValidOps()) &&
+               output.nValue > max_burn_amount;
+    });
+}
+
+util::Expected<TxBroadcast, std::string> RawTransactionBroadcastMethod(const ArgsManager& args)
+{
+    if (!args.GetBoolArg("-privatebroadcast", DEFAULT_PRIVATE_BROADCAST)) {
+        return TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL;
+    }
+    if (!g_reachable_nets.Contains(NET_ONION) && !g_reachable_nets.Contains(NET_I2P)) {
+        return util::Unexpected{std::string{"-privatebroadcast is enabled, but none of the Tor or I2P networks is "
+                                             "reachable. Maybe the location of the Tor proxy couldn't be retrieved "
+                                             "from the Tor daemon at startup. Check whether the Tor daemon is running "
+                                             "and that -torcontrol, -torpassword and -i2psam are configured properly."}};
+    }
+    return TxBroadcast::NO_MEMPOOL_PRIVATE_BROADCAST;
+}
+
 static TransactionError HandleATMPError(const TxValidationState& state, std::string& err_string_out)
 {
     err_string_out = state.ToString();
@@ -137,6 +165,47 @@ TransactionError BroadcastTransaction(NodeContext& node,
     }
 
     return TransactionError::OK;
+}
+
+util::Expected<PackageMempoolAcceptResult, PackageSubmissionError> SubmitPackage(
+    NodeContext& node, const Package& txns, std::optional<CFeeRate> client_maxfeerate)
+{
+    CHECK_NONFATAL(!txns.empty());
+    if (txns.size() > 1 && !IsChildWithParentsTree(txns)) {
+        return util::Unexpected{PackageSubmissionError{TransactionError::INVALID_PACKAGE,
+            "package topology disallowed. not child-with-parents or parents depend on each other."}};
+    }
+
+    auto& mempool{*node.mempool};
+    auto package_result{WITH_LOCK(::cs_main, return ProcessNewPackage(
+        node.chainman->ActiveChainstate(), mempool, txns, /*test_accept=*/false, client_maxfeerate))};
+    switch (package_result.m_state.GetResult()) {
+    case PackageValidationResult::PCKG_RESULT_UNSET:
+        CHECK_NONFATAL(package_result.m_tx_results.size() == txns.size());
+        for (const auto& tx : txns) CHECK_NONFATAL(mempool.exists(tx->GetHash()));
+        break;
+    case PackageValidationResult::PCKG_MEMPOOL_ERROR:
+        return util::Unexpected{PackageSubmissionError{TransactionError::MEMPOOL_ERROR, package_result.m_state.GetRejectReason()}};
+    case PackageValidationResult::PCKG_POLICY:
+    case PackageValidationResult::PCKG_TX:
+        CHECK_NONFATAL(package_result.m_tx_results.size() == txns.size() || package_result.m_tx_results.empty());
+        break;
+    }
+
+    size_t num_broadcast{0};
+    for (const auto& tx : txns) {
+        if (!mempool.exists(tx->GetHash())) continue;
+
+        std::string err_string;
+        const auto err{BroadcastTransaction(node, tx, err_string, /*max_tx_fee=*/0,
+            TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL, /*wait_callback=*/true)};
+        if (err != TransactionError::OK) {
+            return util::Unexpected{PackageSubmissionError{err, strprintf(
+                "transaction broadcast failed: %s (%d transactions were broadcast successfully)", err_string, num_broadcast)}};
+        }
+        ++num_broadcast;
+    }
+    return package_result;
 }
 
 CTransactionRef GetTransaction(const CBlockIndex* const block_index, const CTxMemPool* const mempool, const Txid& hash, const BlockManager& blockman, uint256& hashBlock)

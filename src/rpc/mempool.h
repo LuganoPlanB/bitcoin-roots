@@ -5,8 +5,14 @@
 #ifndef BITCOIN_RPC_MEMPOOL_H
 #define BITCOIN_RPC_MEMPOOL_H
 
+#include <policy/packages.h>
+
 class CTxMemPool;
 class UniValue;
+struct PackageMempoolAcceptResult;
+
+/** Serialize native individual and package-wide submission results. */
+UniValue PackageResultToJSON(const Package& txns, const PackageMempoolAcceptResult& package_result);
 
 /** Mempool information to JSON */
 UniValue MempoolInfoToJSON(const CTxMemPool& pool);

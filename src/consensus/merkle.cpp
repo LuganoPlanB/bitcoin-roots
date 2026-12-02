@@ -95,12 +95,13 @@ uint256 BlockWitnessMerkleRoot(const CBlock& block)
 }
 
 /* This implements a constant-space merkle path calculator, limited to 2^32 leaves. */
-static void MerkleComputation(const std::vector<uint256>& leaves, uint32_t leaf_pos, std::vector<uint256>& path)
+std::vector<uint256> ComputeMerklePath(const std::vector<uint256>& leaves, uint32_t leaf_pos, uint256* root)
 {
-    path.clear();
+    std::vector<uint256> path;
     Assume(leaves.size() <= UINT32_MAX);
-    if (leaves.size() == 0) {
-        return;
+    if (leaves.empty()) {
+        if (root) root->SetNull();
+        return path;
     }
     // count is the number of leaves processed so far.
     uint32_t count = 0;
@@ -171,12 +172,8 @@ static void MerkleComputation(const std::vector<uint256>& leaves, uint32_t leaf_
             level++;
         }
     }
-}
-
-static std::vector<uint256> ComputeMerklePath(const std::vector<uint256>& leaves, uint32_t position) {
-    std::vector<uint256> ret;
-    MerkleComputation(leaves, position, ret);
-    return ret;
+    if (root) *root = h;
+    return path;
 }
 
 std::vector<uint256> TransactionMerklePath(const CBlock& block, uint32_t position)

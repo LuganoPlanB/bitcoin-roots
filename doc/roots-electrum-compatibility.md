@@ -126,6 +126,22 @@ not remove mandatory methods. AuxPoW, name resolution and other altcoin methods,
 pre 1.4 address/header methods and Roots management RPCs return method-not-found.
 Missing indexes/pruned blocks/index lag must never imply complete empty history.
 
+Enable `-txindex=1` on an archival node and wait for it to sync for historical
+`blockchain.transaction.get` lookups by txid. The node serves mempool
+transactions without that index. As with `getrawtransaction`, the genesis
+coinbase is excluded from txid lookup. Its txid and proof are available by
+block position while the genesis block data is retained. Transaction proofs
+and position lookups read the requested active-chain block directly. A pruned
+block can still supply its header and header checkpoint proof.
+
+Standalone broadcasts use the node's configured public or private relay path.
+Package submission uses the native `submitpackage` admission and relay path;
+accepted members can enter the mempool even when another member fails. Both
+methods apply the default raw-transaction fee and burn limits. The fee
+histogram uses base fees paid and BIP141 virtual bytes. It rounds rates down
+to tenths of a satoshi per virtual byte and combines descending buckets until
+a bin reaches 100,000 virtual bytes. The last bin includes any remainder.
+
 ## Reference differences and executed L1 checks
 
 Roots follows the specification's published version set rather than ElectrumX's

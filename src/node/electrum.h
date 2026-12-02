@@ -23,14 +23,14 @@ class ElectrumServer
 {
 public:
     /** The incomplete protocol is available only to the loopback test harness. */
-    static util::Expected<std::unique_ptr<ElectrumServer>, std::string> StartForTests(uint16_t port, std::string genesis_hash, const NodeContext& node);
+    static util::Expected<std::unique_ptr<ElectrumServer>, std::string> StartForTests(uint16_t port, std::string genesis_hash, NodeContext& node);
     ~ElectrumServer();
 
     void Interrupt();
 
 private:
-    ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, const NodeContext& node);
-    void Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, const NodeContext& node) const;
+    ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, NodeContext& node);
+    void Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, NodeContext& node) const;
 
     std::atomic<bool> m_interrupted{false};
     std::thread m_thread;

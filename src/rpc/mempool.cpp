@@ -18,6 +18,7 @@
 #include <node/mempool_persist.h>
 #include <node/mempool_persist_args.h>
 #include <node/transaction.h>
+#include <node/transaction_submission.h>
 #include <node/txorphanage.h>
 #include <node/types.h>
 #include <policy/feerate.h>
@@ -133,10 +134,8 @@ static RPCMethod sendrawtransaction()
                 throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed. Make sure the tx has at least one input.");
             }
 
-            for (const auto& out : mtx.vout) {
-                if((out.scriptPubKey.IsUnspendable() || !out.scriptPubKey.HasValidOps()) && out.nValue > max_burn_amount) {
-                    throw JSONRPCTransactionError(TransactionError::MAX_BURN_EXCEEDED);
-                }
+            if (node::ExceedsMaxBurnAmount(mtx.vout, max_burn_amount)) {
+                throw JSONRPCTransactionError(TransactionError::MAX_BURN_EXCEEDED);
             }
 
             CTransactionRef tx(MakeTransactionRef(std::move(mtx)));
@@ -149,23 +148,13 @@ static RPCMethod sendrawtransaction()
             std::string err_string;
             AssertLockNotHeld(cs_main);
             NodeContext& node = EnsureAnyNodeContext(request.context);
-            const bool private_broadcast_enabled{gArgs.GetBoolArg("-privatebroadcast", DEFAULT_PRIVATE_BROADCAST)};
-            if (private_broadcast_enabled &&
-                !g_reachable_nets.Contains(NET_ONION) &&
-                !g_reachable_nets.Contains(NET_I2P)) {
-                throw JSONRPCError(RPC_MISC_ERROR,
-                                   "-privatebroadcast is enabled, but none of the Tor or I2P networks is "
-                                   "reachable. Maybe the location of the Tor proxy couldn't be retrieved "
-                                   "from the Tor daemon at startup. Check whether the Tor daemon is running "
-                                   "and that -torcontrol, -torpassword and -i2psam are configured properly.");
-            }
-            const auto method = private_broadcast_enabled ? node::TxBroadcast::NO_MEMPOOL_PRIVATE_BROADCAST
-                                                          : node::TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL;
+            const auto method{node::RawTransactionBroadcastMethod(gArgs)};
+            if (!method) throw JSONRPCError(RPC_MISC_ERROR, method.error());
             const TransactionError err = BroadcastTransaction(node,
                                                               tx,
                                                               err_string,
                                                               max_raw_tx_fee,
-                                                              method,
+                                                              *method,
                                                               /*wait_callback=*/true);
             if (TransactionError::OK != err) {
                 throw JSONRPCTransactionError(err, err_string);
@@ -1460,6 +1449,70 @@ static RPCMethod getorphantxs()
     };
 }
 
+UniValue PackageResultToJSON(const Package& txns, const PackageMempoolAcceptResult& package_result)
+{
+    const auto& state{package_result.m_state};
+    std::string package_msg{state.IsValid() ? "success" : state.ToString()};
+
+    UniValue rpc_result{UniValue::VOBJ};
+    rpc_result.pushKV("package_msg", package_msg);
+    UniValue tx_result_map{UniValue::VOBJ};
+    std::set<Txid> replaced_txids;
+    for (const auto& tx : txns) {
+        UniValue result_inner{UniValue::VOBJ};
+        result_inner.pushKV("txid", tx->GetHash().GetHex());
+        const auto wtxid_hex = tx->GetWitnessHash().GetHex();
+        auto it = package_result.m_tx_results.find(tx->GetWitnessHash());
+        if (it == package_result.m_tx_results.end()) {
+            // No per-tx result for this wtxid
+            // Current invariant: per-tx results are all-or-none (every member or empty on package abort).
+            // If any exist yet this one is missing, it's an unexpected partial map.
+            CHECK_NONFATAL(package_result.m_tx_results.empty());
+            result_inner.pushKV("error", "package-not-validated");
+            tx_result_map.pushKV(wtxid_hex, std::move(result_inner));
+            continue;
+        }
+        const auto& tx_result = it->second;
+        switch(it->second.m_result_type) {
+        case MempoolAcceptResult::ResultType::DIFFERENT_WITNESS:
+            result_inner.pushKV("other-wtxid", it->second.m_other_wtxid.value().GetHex());
+            break;
+        case MempoolAcceptResult::ResultType::INVALID:
+            result_inner.pushKV("error", it->second.m_state.ToString());
+            break;
+        case MempoolAcceptResult::ResultType::VALID:
+        case MempoolAcceptResult::ResultType::MEMPOOL_ENTRY:
+            result_inner.pushKV("vsize_adjusted", it->second.m_vsize.value());
+            result_inner.pushKV("vsize", it->second.m_vsize.value());
+            result_inner.pushKV("vsize_bip141", GetVirtualTransactionSize(*tx));
+            UniValue fees(UniValue::VOBJ);
+            fees.pushKV("base", ValueFromAmount(it->second.m_base_fees.value()));
+            if (tx_result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
+                // Effective feerate is not provided for MEMPOOL_ENTRY transactions even
+                // though modified fees is known, because it is unknown whether package
+                // feerate was used when it was originally submitted.
+                fees.pushKV("effective-feerate", ValueFromAmount(tx_result.m_effective_feerate.value().GetFeePerK()));
+                UniValue effective_includes_res(UniValue::VARR);
+                for (const auto& wtxid : tx_result.m_wtxids_fee_calculations.value()) {
+                    effective_includes_res.push_back(wtxid.ToString());
+                }
+                fees.pushKV("effective-includes", std::move(effective_includes_res));
+            }
+            result_inner.pushKV("fees", std::move(fees));
+            for (const auto& ptx : it->second.m_replaced_transactions) {
+                replaced_txids.insert(ptx->GetHash());
+            }
+            break;
+        }
+        tx_result_map.pushKV(wtxid_hex, std::move(result_inner));
+    }
+    rpc_result.pushKV("tx-results", std::move(tx_result_map));
+    UniValue replaced_list(UniValue::VARR);
+    for (const auto& txid : replaced_txids) replaced_list.push_back(txid.ToString());
+    rpc_result.pushKV("replaced-transactions", std::move(replaced_list));
+    return rpc_result;
+}
+
 static RPCMethod submitpackage()
 {
     return RPCMethod{"submitpackage",
@@ -1547,134 +1600,18 @@ static RPCMethod submitpackage()
                                        "TX decode failed: " + rawtx.get_str() + " Make sure the tx has at least one input.");
                 }
 
-                for (const auto& out : mtx.vout) {
-                    if((out.scriptPubKey.IsUnspendable() || !out.scriptPubKey.HasValidOps()) && out.nValue > max_burn_amount) {
-                        throw JSONRPCTransactionError(TransactionError::MAX_BURN_EXCEEDED);
-                    }
+                if (node::ExceedsMaxBurnAmount(mtx.vout, max_burn_amount)) {
+                    throw JSONRPCTransactionError(TransactionError::MAX_BURN_EXCEEDED);
                 }
 
                 txns.emplace_back(MakeTransactionRef(std::move(mtx)));
             }
-            CHECK_NONFATAL(!txns.empty());
-            if (txns.size() > 1 && !IsChildWithParentsTree(txns)) {
-                throw JSONRPCTransactionError(TransactionError::INVALID_PACKAGE, "package topology disallowed. not child-with-parents or parents depend on each other.");
-            }
-
             NodeContext& node = EnsureAnyNodeContext(request.context);
-            CTxMemPool& mempool = EnsureMemPool(node);
-            Chainstate& chainstate = EnsureChainman(node).ActiveChainstate();
-            const auto package_result = WITH_LOCK(::cs_main, return ProcessNewPackage(chainstate, mempool, txns, /*test_accept=*/ false, client_maxfeerate));
-
-            std::string package_msg = "success";
-
-            // First catch package-wide errors, continue if we can
-            switch(package_result.m_state.GetResult()) {
-                case PackageValidationResult::PCKG_RESULT_UNSET:
-                {
-                    // Belt-and-suspenders check; everything should be successful here
-                    CHECK_NONFATAL(package_result.m_tx_results.size() == txns.size());
-                    for (const auto& tx : txns) {
-                        CHECK_NONFATAL(mempool.exists(tx->GetHash()));
-                    }
-                    break;
-                }
-                case PackageValidationResult::PCKG_MEMPOOL_ERROR:
-                {
-                    // This only happens with internal bug; user should stop and report
-                    throw JSONRPCTransactionError(TransactionError::MEMPOOL_ERROR,
-                        package_result.m_state.GetRejectReason());
-                }
-                case PackageValidationResult::PCKG_POLICY:
-                case PackageValidationResult::PCKG_TX:
-                {
-                    // Package-wide error we want to return, but we also want to return individual responses
-                    package_msg = package_result.m_state.ToString();
-                    CHECK_NONFATAL(package_result.m_tx_results.size() == txns.size() ||
-                            package_result.m_tx_results.empty());
-                    break;
-                }
-            }
-
-            size_t num_broadcast{0};
-            for (const auto& tx : txns) {
-                // We don't want to re-submit the txn for validation in BroadcastTransaction
-                if (!mempool.exists(tx->GetHash())) {
-                    continue;
-                }
-
-                // We do not expect an error here; we are only broadcasting things already/still in mempool
-                std::string err_string;
-                const auto err = BroadcastTransaction(node,
-                                                      tx,
-                                                      err_string,
-                                                      /*max_tx_fee=*/0,
-                                                      node::TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL,
-                                                      /*wait_callback=*/true);
-                if (err != TransactionError::OK) {
-                    throw JSONRPCTransactionError(err,
-                        strprintf("transaction broadcast failed: %s (%d transactions were broadcast successfully)",
-                            err_string, num_broadcast));
-                }
-                num_broadcast++;
-            }
-
-            UniValue rpc_result{UniValue::VOBJ};
-            rpc_result.pushKV("package_msg", package_msg);
-            UniValue tx_result_map{UniValue::VOBJ};
-            std::set<Txid> replaced_txids;
-            for (const auto& tx : txns) {
-                UniValue result_inner{UniValue::VOBJ};
-                result_inner.pushKV("txid", tx->GetHash().GetHex());
-                const auto wtxid_hex = tx->GetWitnessHash().GetHex();
-                auto it = package_result.m_tx_results.find(tx->GetWitnessHash());
-                if (it == package_result.m_tx_results.end()) {
-                    // No per-tx result for this wtxid
-                    // Current invariant: per-tx results are all-or-none (every member or empty on package abort).
-                    // If any exist yet this one is missing, it's an unexpected partial map.
-                    CHECK_NONFATAL(package_result.m_tx_results.empty());
-                    result_inner.pushKV("error", "package-not-validated");
-                    tx_result_map.pushKV(wtxid_hex, std::move(result_inner));
-                    continue;
-                }
-                const auto& tx_result = it->second;
-                switch(it->second.m_result_type) {
-                case MempoolAcceptResult::ResultType::DIFFERENT_WITNESS:
-                    result_inner.pushKV("other-wtxid", it->second.m_other_wtxid.value().GetHex());
-                    break;
-                case MempoolAcceptResult::ResultType::INVALID:
-                    result_inner.pushKV("error", it->second.m_state.ToString());
-                    break;
-                case MempoolAcceptResult::ResultType::VALID:
-                case MempoolAcceptResult::ResultType::MEMPOOL_ENTRY:
-                    result_inner.pushKV("vsize_adjusted", it->second.m_vsize.value());
-                    result_inner.pushKV("vsize", it->second.m_vsize.value());
-                    result_inner.pushKV("vsize_bip141", GetVirtualTransactionSize(*tx));
-                    UniValue fees(UniValue::VOBJ);
-                    fees.pushKV("base", ValueFromAmount(it->second.m_base_fees.value()));
-                    if (tx_result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
-                        // Effective feerate is not provided for MEMPOOL_ENTRY transactions even
-                        // though modified fees is known, because it is unknown whether package
-                        // feerate was used when it was originally submitted.
-                        fees.pushKV("effective-feerate", ValueFromAmount(tx_result.m_effective_feerate.value().GetFeePerK()));
-                        UniValue effective_includes_res(UniValue::VARR);
-                        for (const auto& wtxid : tx_result.m_wtxids_fee_calculations.value()) {
-                            effective_includes_res.push_back(wtxid.ToString());
-                        }
-                        fees.pushKV("effective-includes", std::move(effective_includes_res));
-                    }
-                    result_inner.pushKV("fees", std::move(fees));
-                    for (const auto& ptx : it->second.m_replaced_transactions) {
-                        replaced_txids.insert(ptx->GetHash());
-                    }
-                    break;
-                }
-                tx_result_map.pushKV(wtxid_hex, std::move(result_inner));
-            }
-            rpc_result.pushKV("tx-results", std::move(tx_result_map));
-            UniValue replaced_list(UniValue::VARR);
-            for (const auto& txid : replaced_txids) replaced_list.push_back(txid.ToString());
-            rpc_result.pushKV("replaced-transactions", std::move(replaced_list));
-            return rpc_result;
+            EnsureMemPool(node);
+            EnsureChainman(node);
+            const auto result{node::SubmitPackage(node, txns, client_maxfeerate)};
+            if (!result) throw JSONRPCTransactionError(result.error().code, result.error().message);
+            return PackageResultToJSON(txns, *result);
         },
     };
 }

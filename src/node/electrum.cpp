@@ -4,26 +4,48 @@
 
 #include <node/electrum.h>
 
+#include <chain.h>
 #include <clientversion.h>
 #include <compat/compat.h>
+#include <common/messages.h>
+#include <consensus/merkle.h>
+#include <core_io.h>
+#include <index/txindex.h>
+#include <kernel/chainparams.h>
 #include <logging.h>
 #include <netbase.h>
+#include <node/context.h>
 #include <node/electrum_history.h>
+#include <node/transaction.h>
+#include <node/transaction_submission.h>
+#include <policy/fees/estimator_man.h>
+#include <policy/policy.h>
+#include <rpc/mempool.h>
 #include <rpc/protocol.h>
 #include <rpc/request.h>
+#include <streams.h>
 #include <tinyformat.h>
+#include <txmempool.h>
 #include <univalue.h>
+#include <util/fees.h>
 #include <util/sock.h>
 #include <util/strencodings.h>
 #include <util/thread.h>
+#include <validation.h>
+#include <validationinterface.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <functional>
+#include <initializer_list>
 #include <iterator>
+#include <map>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
@@ -36,6 +58,7 @@ namespace {
 constexpr size_t MAX_FRAME_SIZE{16 * 1024 * 1024};
 constexpr size_t MAX_BATCH_ITEMS{64};
 constexpr size_t MAX_TEST_SESSIONS{8};
+constexpr int MAX_HEADERS{2016};
 constexpr auto POLL_INTERVAL{std::chrono::milliseconds{100}};
 constexpr int SOCKET_OPTION_TRUE{1};
 
@@ -54,11 +77,17 @@ constexpr std::array TEST_VERSIONS{
     ProtocolVersion{"1.6", {1, 6, 0}},
 };
 
-enum class Method { VERSION, FEATURES, EMPTY_STRING, PING, HISTORY, MEMPOOL, BALANCE, UNSPENT };
+enum class Method {
+    VERSION, FEATURES, EMPTY_STRING, PING, HISTORY, MEMPOOL, BALANCE, UNSPENT,
+    HEADER, HEADERS, TRANSACTION, TX_MERKLE, TX_POSITION, BROADCAST, BROADCAST_PACKAGE,
+    ESTIMATE_FEE, RELAY_FEE, MEMPOOL_INFO, FEE_HISTOGRAM,
+};
+enum class Availability { ALL, BEFORE_1_6, SINCE_1_6 };
 struct MethodEntry {
     std::string_view name;
     Method handler;
-    bool takes_script_hash{false};
+    bool takes_args{false};
+    Availability availability{Availability::ALL};
 };
 // This table is independent of the node's management RPC dispatch.
 constexpr std::array METHODS{
@@ -71,6 +100,17 @@ constexpr std::array METHODS{
     MethodEntry{"blockchain.scripthash.get_mempool", Method::MEMPOOL, true},
     MethodEntry{"blockchain.scripthash.get_balance", Method::BALANCE, true},
     MethodEntry{"blockchain.scripthash.listunspent", Method::UNSPENT, true},
+    MethodEntry{"blockchain.block.header", Method::HEADER, true},
+    MethodEntry{"blockchain.block.headers", Method::HEADERS, true},
+    MethodEntry{"blockchain.transaction.get", Method::TRANSACTION, true},
+    MethodEntry{"blockchain.transaction.get_merkle", Method::TX_MERKLE, true},
+    MethodEntry{"blockchain.transaction.id_from_pos", Method::TX_POSITION, true},
+    MethodEntry{"blockchain.transaction.broadcast", Method::BROADCAST, true},
+    MethodEntry{"blockchain.transaction.broadcast_package", Method::BROADCAST_PACKAGE, true, Availability::SINCE_1_6},
+    MethodEntry{"blockchain.estimatefee", Method::ESTIMATE_FEE, true},
+    MethodEntry{"blockchain.relayfee", Method::RELAY_FEE, false, Availability::BEFORE_1_6},
+    MethodEntry{"mempool.get_info", Method::MEMPOOL_INFO, false, Availability::SINCE_1_6},
+    MethodEntry{"mempool.get_fee_histogram", Method::FEE_HISTOGRAM},
 };
 
 std::optional<Version> ParseVersion(const UniValue& value)
@@ -144,10 +184,350 @@ UniValue ScriptHashResult(Method method, const UniValue& params, const NodeConte
     return rows;
 }
 
+// Omitted optional arguments are distinct from explicit null values.
+std::vector<const UniValue*> ReadArgs(const UniValue& params, std::initializer_list<std::string_view> names, size_t required)
+{
+    std::vector<const UniValue*> args(names.size(), nullptr);
+    if (params.size() > names.size()) throw JSONRPCError(RPC_INVALID_PARAMS, "Too many arguments");
+    for (size_t i{0}; i < params.size(); ++i) {
+        size_t position{i};
+        if (params.isObject()) {
+            const auto it{std::ranges::find(names, params.getKeys()[i])};
+            if (it == names.end()) throw JSONRPCError(RPC_INVALID_PARAMS, "Unknown argument");
+            position = it - names.begin();
+        }
+        if (args[position]) throw JSONRPCError(RPC_INVALID_PARAMS, "Duplicate argument");
+        args[position] = &params.getValues()[i];
+    }
+    if (std::ranges::any_of(std::span{args}.first(required), [](const auto* arg) { return !arg; })) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "Missing required arguments");
+    }
+    return args;
+}
+
+int64_t ReadNonNegative(const UniValue* value)
+{
+    if (!value) return 0;
+    const auto number{value->isNum() ? ToIntegral<int64_t>(value->getValStr()) : std::nullopt};
+    if (!number || *number < 0) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a non-negative integer");
+    return *number;
+}
+
+bool ReadBool(const UniValue* value)
+{
+    if (!value) return false;
+    if (!value->isBool()) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a boolean");
+    return value->get_bool();
+}
+
+Txid ReadTxid(const UniValue& value)
+{
+    const auto hash{value.isStr() ? uint256::FromHex(value.get_str()) : std::nullopt};
+    if (!hash) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a 32-byte hexadecimal tx_hash");
+    return Txid::FromUint256(*hash);
+}
+
+UniValue HashArray(const std::vector<uint256>& hashes)
+{
+    UniValue result{UniValue::VARR};
+    result.reserve(hashes.size());
+    for (const auto& hash : hashes) result.push_back(hash.GetHex());
+    return result;
+}
+
+void AddHeaderProof(UniValue& result, int height, const CBlockIndex& checkpoint)
+{
+    std::vector<uint256> leaves(static_cast<size_t>(checkpoint.nHeight) + 1);
+    const CBlockIndex* index{&checkpoint};
+    for (auto it{leaves.rbegin()}; it != leaves.rend(); ++it, index = index->pprev) {
+        *it = index->GetBlockHash();
+    }
+    uint256 root;
+    result.pushKV("branch", HashArray(ComputeMerklePath(leaves, height, &root)));
+    result.pushKV("root", root.GetHex());
+}
+
+UniValue HeadersResult(const ChainstateManager& chainman, const UniValue& params, bool single, bool array_response)
+{
+    const auto args{single ? ReadArgs(params, {"height", "cp_height"}, 1)
+                           : ReadArgs(params, {"start_height", "count", "cp_height"}, 2)};
+    const int64_t start{ReadNonNegative(args[0])};
+    const int64_t requested{single ? 1 : ReadNonNegative(args[1])};
+    const int64_t checkpoint_height{ReadNonNegative(args.back())};
+    std::vector<const CBlockIndex*> headers;
+    const CBlockIndex* checkpoint{nullptr};
+    {
+        LOCK(cs_main);
+        const auto& chain{chainman.ActiveChain()};
+        if (checkpoint_height != 0) {
+            // Validate the requested last height before applying the response
+            // limit. Compare by subtraction to avoid an overflowing sum.
+            if (checkpoint_height > chain.Height() || start - 1 > checkpoint_height ||
+                requested > checkpoint_height - (start - 1)) {
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Requested range exceeds an active checkpoint");
+            }
+            checkpoint = chain[static_cast<int>(checkpoint_height)];
+        }
+        if (start <= chain.Height()) {
+            const int count{static_cast<int>(std::min({requested, int64_t{MAX_HEADERS}, chain.Height() - start + 1}))};
+            headers.reserve(count);
+            for (int i{0}; i < count; ++i) headers.push_back(chain[static_cast<int>(start + i)]);
+        }
+    }
+    // Both the selected headers and the checkpoint's immutable ancestry were
+    // captured from the same active chain. No hashing holds cs_main.
+    if (single) {
+        if (headers.empty()) throw JSONRPCError(2, "Block header is unavailable");
+        const auto header{HexStr(DataStream{} << headers.front()->GetBlockHeader())};
+        if (!checkpoint) return UniValue{header};
+        UniValue result{UniValue::VOBJ};
+        result.pushKV("header", header);
+        AddHeaderProof(result, headers.front()->nHeight, *checkpoint);
+        return result;
+    }
+
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("count", headers.size());
+    result.pushKV("max", MAX_HEADERS);
+    if (array_response) {
+        UniValue items{UniValue::VARR};
+        items.reserve(headers.size());
+        for (const auto* index : headers) items.push_back(HexStr(DataStream{} << index->GetBlockHeader()));
+        result.pushKV("headers", std::move(items));
+    } else {
+        std::string hex;
+        hex.reserve(headers.size() * 160);
+        for (const auto* index : headers) hex += HexStr(DataStream{} << index->GetBlockHeader());
+        result.pushKV("hex", std::move(hex));
+    }
+    if (checkpoint && !headers.empty()) AddHeaderProof(result, headers.back()->nHeight, *checkpoint);
+    return result;
+}
+
+UniValue TransactionResult(const NodeContext& node, const UniValue& params)
+{
+    const auto args{ReadArgs(params, {"tx_hash", "verbose"}, 1)};
+    const auto txid{ReadTxid(*args[0])};
+    const bool verbose{ReadBool(args[1])};
+    const auto& chainman{*node.chainman};
+
+    if (txid.ToUint256() == chainman.GetParams().GenesisBlock().hashMerkleRoot) {
+        throw JSONRPCError(2, "The genesis coinbase transaction is unavailable by txid");
+    }
+    const auto mempool_tx{node.mempool ? node.mempool->info(txid) : TxMempoolInfo{}};
+    if (mempool_tx.tx) {
+        if (!verbose) return UniValue{EncodeHexTx(*mempool_tx.tx)};
+        UniValue result{UniValue::VOBJ};
+        TxToUniv(*mempool_tx.tx, {}, result);
+        result.pushKV("vsize_adjusted", mempool_tx.vsize);
+        return result;
+    }
+
+    if (!g_txindex) throw JSONRPCError(2, "Transaction not in mempool; historical queries require -txindex");
+    if (!g_txindex->BlockUntilSyncedToCurrentChain()) throw JSONRPCError(2, "Transaction index is syncing");
+    const auto indexed{g_txindex->FindTx(txid)};
+    if (!indexed) throw JSONRPCError(2, "Transaction is unavailable");
+
+    int64_t confirmations;
+    int64_t time;
+    {
+        LOCK(cs_main);
+        const auto& chain{chainman.ActiveChain()};
+        const auto* index{chainman.m_blockman.LookupBlockIndex(indexed->block_hash)};
+        if (!index || !chain.Contains(*index)) throw JSONRPCError(2, "Transaction is not in the active chain");
+        confirmations = 1 + int64_t{chain.Height()} - index->nHeight;
+        time = index->GetBlockTime();
+    }
+    if (!verbose) return UniValue{EncodeHexTx(*indexed->tx)};
+    UniValue result{UniValue::VOBJ};
+    TxToUniv(*indexed->tx, indexed->block_hash, result);
+    result.pushKV("confirmations", confirmations);
+    result.pushKV("time", time);
+    result.pushKV("blocktime", time);
+    return result;
+}
+
+CBlock ReadActiveBlock(const ChainstateManager& chainman, int64_t height)
+{
+    const CBlockIndex* index;
+    {
+        LOCK(cs_main);
+        const auto& chain{chainman.ActiveChain()};
+        if (height > chain.Height()) throw JSONRPCError(2, "Block is unavailable at the requested height");
+        index = chain[static_cast<int>(height)];
+        if (!(index->nStatus & BLOCK_HAVE_DATA)) throw JSONRPCError(2, "Block data is unavailable");
+    }
+    CBlock block;
+    if (!chainman.m_blockman.ReadBlock(block, *index)) throw JSONRPCError(2, "Block data is unavailable");
+    // An on-disk read can race with a reorg. Verify the selected height again
+    // before serving transaction data from it.
+    if (!WITH_LOCK(cs_main, return chainman.ActiveChain().Contains(*index))) {
+        throw JSONRPCError(2, "Active chain changed while reading the block");
+    }
+    return block;
+}
+
+UniValue TransactionMerkleResult(const ChainstateManager& chainman, const UniValue& params)
+{
+    const auto args{ReadArgs(params, {"tx_hash", "height"}, 2)};
+    const auto txid{ReadTxid(*args[0])};
+    const auto height{ReadNonNegative(args[1])};
+    const auto block{ReadActiveBlock(chainman, height)};
+    const auto it{std::ranges::find_if(block.vtx, [&](const auto& tx) { return tx->GetHash() == txid; })};
+    if (it == block.vtx.end()) throw JSONRPCError(2, "Transaction not found at the requested height");
+    const auto position{static_cast<uint32_t>(it - block.vtx.begin())};
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("block_height", height);
+    result.pushKV("merkle", HashArray(TransactionMerklePath(block, position)));
+    result.pushKV("pos", position);
+    return result;
+}
+
+UniValue TransactionPositionResult(const ChainstateManager& chainman, const UniValue& params)
+{
+    const auto args{ReadArgs(params, {"height", "tx_pos", "merkle"}, 2)};
+    const auto height{ReadNonNegative(args[0])};
+    const auto position{static_cast<uint64_t>(ReadNonNegative(args[1]))};
+    const bool merkle{ReadBool(args[2])};
+    const auto block{ReadActiveBlock(chainman, height)};
+    if (position >= block.vtx.size()) throw JSONRPCError(RPC_INVALID_PARAMS, "Transaction position is out of range");
+    const auto txid{block.vtx[position]->GetHash().GetHex()};
+    if (!merkle) return UniValue{txid};
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("tx_hash", txid);
+    result.pushKV("merkle", HashArray(TransactionMerklePath(block, static_cast<uint32_t>(position))));
+    return result;
+}
+
+const CTxMemPool& RequireMempool(const NodeContext& node)
+{
+    if (!node.mempool) throw JSONRPCError(2, "Mempool is unavailable");
+    return *node.mempool;
+}
+
+CTransactionRef DecodeBroadcastTransaction(const UniValue& raw_tx)
+{
+    CMutableTransaction decoded;
+    if (!raw_tx.isStr() || !DecodeHexTx(decoded, raw_tx.get_str())) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a hex-encoded transaction");
+    }
+    if (ExceedsMaxBurnAmount(decoded.vout, DEFAULT_MAX_BURN_AMOUNT)) {
+        throw JSONRPCError(2, common::TransactionErrorString(TransactionError::MAX_BURN_EXCEEDED).original);
+    }
+    return MakeTransactionRef(std::move(decoded));
+}
+
+UniValue BroadcastResult(NodeContext& node, const UniValue& params)
+{
+    const auto args{ReadArgs(params, {"raw_tx"}, 1)};
+    const auto tx{DecodeBroadcastTransaction(*args[0])};
+    RequireMempool(node);
+    const auto method{RawTransactionBroadcastMethod(*node.args)};
+    if (!method) throw JSONRPCError(2, method.error());
+    const auto max_tx_fee{DEFAULT_MAX_RAW_TX_FEE_RATE.GetFee(GetVirtualTransactionSize(*tx))};
+    std::string error;
+    const auto status{BroadcastTransaction(node, tx, error, max_tx_fee, *method, /*wait_callback=*/true)};
+    if (status != TransactionError::OK) {
+        throw JSONRPCError(2, error.empty() ? common::TransactionErrorString(status).original : error);
+    }
+    return UniValue{tx->GetHash().GetHex()};
+}
+
+UniValue BroadcastPackageResult(NodeContext& node, const UniValue& params)
+{
+    const auto args{ReadArgs(params, {"raw_txs", "verbose"}, 1)};
+    const auto& raw_txs{*args[0]};
+    const bool verbose{ReadBool(args[1])};
+    if (!raw_txs.isArray() || raw_txs.empty() || raw_txs.size() > MAX_PACKAGE_COUNT) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, strprintf("Expected between 1 and %u raw transactions", MAX_PACKAGE_COUNT));
+    }
+    Package txs;
+    txs.reserve(raw_txs.size());
+    for (const auto& raw_tx : raw_txs.getValues()) txs.push_back(DecodeBroadcastTransaction(raw_tx));
+
+    RequireMempool(node);
+    const auto submitted{SubmitPackage(node, txs, DEFAULT_MAX_RAW_TX_FEE_RATE)};
+    if (!submitted) {
+        const auto& error{submitted.error()};
+        throw JSONRPCError(2, error.message.empty() ? common::TransactionErrorString(error.code).original : error.message);
+    }
+    auto native{PackageResultToJSON(txs, *submitted)};
+    if (verbose) return native;
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("success", submitted->m_state.IsValid());
+    UniValue errors{UniValue::VARR};
+    for (const auto& row : native["tx-results"].getValues()) {
+        if (!row.exists("error")) continue;
+        UniValue error{UniValue::VOBJ};
+        error.pushKV("txid", row["txid"]);
+        error.pushKV("error", row["error"]);
+        errors.push_back(std::move(error));
+    }
+    if (!errors.empty()) result.pushKV("errors", std::move(errors));
+    return result;
+}
+
+UniValue EstimateFeeResult(const NodeContext& node, const UniValue& params, bool supports_mode)
+{
+    const auto args{supports_mode ? ReadArgs(params, {"number", "mode"}, 1) : ReadArgs(params, {"number"}, 1)};
+    const auto target{ReadNonNegative(args[0])};
+    FeeEstimateMode mode{FeeEstimateMode::ECONOMICAL};
+    if (supports_mode && args[1] && !args[1]->isNull() &&
+        (!args[1]->isStr() || !common::FeeModeFromString(args[1]->get_str(), mode))) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, common::InvalidEstimateModeErrorMessage());
+    }
+    const auto& pool{RequireMempool(node)};
+    if (!node.fee_estimator_man) throw JSONRPCError(2, "Fee estimator is unavailable");
+    const auto& estimator{*node.fee_estimator_man};
+    if (target < 1 || target > estimator.MaximumTarget()) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, strprintf("Expected a confirmation target from 1 to %u", estimator.MaximumTarget()));
+    }
+    node.validation_signals->SyncWithValidationInterfaceQueue();
+    const auto estimate{estimator.GetFeeRateEstimate(FeeRateEstimatorType::AUTO, target, mode == FeeEstimateMode::CONSERVATIVE)};
+    if (!estimate) return UniValue{-1};
+    const auto rate{std::max({CFeeRate{estimate->feerate}, pool.GetMinFee(), pool.m_opts.min_relay_feerate})};
+    return ValueFromAmount(rate.GetFeePerK());
+}
+
+UniValue MempoolFeeInfo(const CTxMemPool& pool)
+{
+    LOCK(pool.cs);
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("mempoolminfee", ValueFromAmount(std::max(pool.GetMinFee(), pool.m_opts.min_relay_feerate).GetFeePerK()));
+    result.pushKV("minrelaytxfee", ValueFromAmount(pool.m_opts.min_relay_feerate.GetFeePerK()));
+    result.pushKV("incrementalrelayfee", ValueFromAmount(pool.m_opts.incremental_relay_feerate.GetFeePerK()));
+    return result;
+}
+
+UniValue FeeHistogram(const CTxMemPool& pool)
+{
+    // Bucket base fees by tenths of a satoshi per BIP141 virtual byte.
+    // Round down so each bucket's label is its inclusive lower bound.
+    std::map<CAmount, uint64_t, std::greater<>> buckets;
+    for (const auto& entry : pool.infoAll()) {
+        const auto vsize{GetVirtualTransactionSize(*entry.tx)};
+        buckets[entry.fee * 10 / vsize] += vsize;
+    }
+
+    constexpr uint64_t MIN_BIN_VSIZE{100'000};
+    UniValue result{UniValue::VARR};
+    uint64_t bin_size{0};
+    for (auto it{buckets.begin()}; it != buckets.end(); ++it) {
+        bin_size += it->second;
+        if (bin_size < MIN_BIN_VSIZE && std::next(it) != buckets.end()) continue;
+        UniValue bin{UniValue::VARR};
+        bin.push_back(UniValue{UniValue::VNUM, strprintf("%d.%d", it->first / 10, it->first % 10)});
+        bin.push_back(bin_size);
+        result.push_back(std::move(bin));
+        bin_size = 0;
+    }
+    return result;
+}
+
 class Session
 {
 public:
-    explicit Session(const NodeContext& node) : m_node{node} {}
+    explicit Session(NodeContext& node) : m_node{node} {}
     /** A null return means no response, including notification-only batches. */
     UniValue Process(std::string_view frame, const std::string& genesis_hash);
     bool Closing() const { return m_closing; }
@@ -156,7 +536,8 @@ private:
     UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash);
     UniValue Negotiate(const UniValue& params, bool first_message);
 
-    const NodeContext& m_node;
+    NodeContext& m_node;
+    bool m_protocol_1_6{false};
     bool m_first_message{true};
     bool m_version_requested{false};
     bool m_closing{false};
@@ -216,6 +597,7 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
         }
 
         UniValue result{UniValue::VARR};
+        m_protocol_1_6 = it->name == "1.6";
         result.push_back(ServerSoftware());
         result.push_back(std::string{it->name});
         return result;
@@ -251,11 +633,15 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
     UniValue error;
     try {
         const auto handler{std::ranges::find(METHODS, method.get_str(), &MethodEntry::name)};
-        if (handler == METHODS.end()) throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Method not found");
+        if (handler == METHODS.end() ||
+            (m_protocol_1_6 && handler->availability == Availability::BEFORE_1_6) ||
+            (!m_protocol_1_6 && handler->availability == Availability::SINCE_1_6)) {
+            throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Method not found");
+        }
         if (request.exists("params") && !params.isArray() && !(has_version && params.isObject())) {
             throw JSONRPCError(RPC_INVALID_PARAMS, "Expected structured parameters");
         }
-        if (handler->handler != Method::VERSION && !handler->takes_script_hash && !params.empty()) {
+        if (handler->handler != Method::VERSION && !handler->takes_args && !params.empty()) {
             throw JSONRPCError(RPC_INVALID_PARAMS, "Method takes no arguments");
         }
 
@@ -276,6 +662,37 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         case Method::BALANCE:
         case Method::UNSPENT:
             if (!notification) result = ScriptHashResult(handler->handler, params, m_node);
+            break;
+        case Method::HEADER:
+        case Method::HEADERS:
+            if (!notification) result = HeadersResult(*m_node.chainman, params, handler->handler == Method::HEADER, m_protocol_1_6);
+            break;
+        case Method::TRANSACTION:
+            if (!notification) result = TransactionResult(m_node, params);
+            break;
+        case Method::TX_MERKLE:
+            if (!notification) result = TransactionMerkleResult(*m_node.chainman, params);
+            break;
+        case Method::TX_POSITION:
+            if (!notification) result = TransactionPositionResult(*m_node.chainman, params);
+            break;
+        case Method::BROADCAST:
+            result = BroadcastResult(m_node, params);
+            break;
+        case Method::BROADCAST_PACKAGE:
+            result = BroadcastPackageResult(m_node, params);
+            break;
+        case Method::ESTIMATE_FEE:
+            if (!notification) result = EstimateFeeResult(m_node, params, m_protocol_1_6);
+            break;
+        case Method::RELAY_FEE:
+            if (!notification) result = ValueFromAmount(RequireMempool(m_node).m_opts.min_relay_feerate.GetFeePerK());
+            break;
+        case Method::MEMPOOL_INFO:
+            if (!notification) result = MempoolFeeInfo(RequireMempool(m_node));
+            break;
+        case Method::FEE_HISTOGRAM:
+            if (!notification) result = FeeHistogram(RequireMempool(m_node));
             break;
         }
     } catch (UniValue& err) {
@@ -307,7 +724,7 @@ UniValue Session::Process(std::string_view frame, const std::string& genesis_has
 }
 
 struct Client {
-    explicit Client(const NodeContext& node) : session{node} {}
+    explicit Client(NodeContext& node) : session{node} {}
 
     Session session;
     std::string frame;
@@ -356,7 +773,7 @@ bool WriteClient(const Sock& sock, Client& client)
 
 } // namespace
 
-util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::StartForTests(uint16_t port, std::string genesis_hash, const NodeContext& node)
+util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::StartForTests(uint16_t port, std::string genesis_hash, NodeContext& node)
 {
     const auto addr{LookupNumeric("127.0.0.1", port)};
     sockaddr_storage storage;
@@ -385,7 +802,7 @@ util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::Sta
     }
 }
 
-ElectrumServer::ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, const NodeContext& node)
+ElectrumServer::ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, NodeContext& node)
     : m_thread{[this, listener = std::move(listener), genesis_hash = std::move(genesis_hash), &node] {
           util::TraceThread("electrum", [&] { Run(listener, genesis_hash, node); });
       }}
@@ -403,7 +820,7 @@ void ElectrumServer::Interrupt()
     m_interrupted = true;
 }
 
-void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, const NodeContext& node) const
+void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, NodeContext& node) const
 {
     std::unordered_map<std::shared_ptr<const Sock>, Client> clients;
     while (!m_interrupted) {

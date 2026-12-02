@@ -19,6 +19,9 @@ class CBlock;
  */
 uint256 ComputeMerkleRoot(std::vector<uint256> hashes, bool* mutated = nullptr);
 
+/** Compute a Merkle path (deepest pairing first) and optionally its tree root. */
+std::vector<uint256> ComputeMerklePath(const std::vector<uint256>& leaves, uint32_t position, uint256* root = nullptr);
+
 /*
  * Compute the Merkle root of the transactions in a block.
  * *mutated is set to true if a duplicated subtree was found.

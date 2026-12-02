@@ -13,11 +13,11 @@ import socket
 import time
 
 from test_framework.blocktools import create_block, create_coinbase
-from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
-from test_framework.script import CScript, OP_TRUE
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, hash256
+from test_framework.script import CScript, OP_RETURN, OP_TRUE
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.test_node import ErrorMatch
-from test_framework.util import assert_equal, assert_raises
+from test_framework.util import assert_equal, assert_raises, assert_raises_rpc_error
 from test_framework.wallet import MiniWallet
 
 
@@ -65,6 +65,25 @@ def unspent(txid, pos, height, value):
     return {"tx_hash": txid, "tx_pos": pos, "height": height, "value": value}
 
 
+def merkle_root(hashes):
+    layer = [bytes.fromhex(value)[::-1] for value in hashes]
+    while len(layer) > 1:
+        if len(layer) % 2:
+            layer.append(layer[-1])
+        layer = [hash256(layer[i] + layer[i + 1]) for i in range(0, len(layer), 2)]
+    return layer[0][::-1].hex()
+
+
+def verify_branch(leaf, position, branch, expected_root):
+    value = bytes.fromhex(leaf)[::-1]
+    for sibling in branch:
+        sibling = bytes.fromhex(sibling)[::-1]
+        value = hash256(sibling + value if position & 1 else value + sibling)
+        position >>= 1
+    assert_equal(position, 0)
+    assert_equal(value[::-1].hex(), expected_root)
+
+
 class ElectrumInterfaceTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
@@ -79,6 +98,16 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         with socket.create_connection(self.address, timeout=5) as sock:
             with sock.makefile("rb") as stream:
                 yield sock, stream
+
+    def electrum_call(self, session, method, params, *, error=None):
+        sock, stream = session
+        method = method if method.startswith("mempool.") else "blockchain." + method
+        sock.sendall(frame(dict(PING, method=method, params=params)))
+        if error is not None:
+            return read_error(stream, error, 0)
+        result = json.loads(stream.readline(), parse_float=Decimal)
+        assert_equal(result, reply(result["result"]))
+        return result["result"]
 
     def test_startup(self):
         self.log.info("E03.startup: default disabled, invalid port, and occupied port")
@@ -402,6 +431,7 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             expiry_trigger = node.sendrawtransaction(unrelated["hex"])
             assert_equal(node.getrawmempool(), [expiry_trigger])
             check_state("expired", received, [], (total, 0), initial_utxos)
+            node.setmocktime(0)
             self.log.debug("E04.reference_inputs %s", json.dumps({
                 "funding_id": funding_id, "funding_height": funding_height,
                 "first_value": first_value, "second_value": second_value,
@@ -476,6 +506,302 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             sock.sendall(frame(script_request("get_history", [script_hash(oversized)])))
             assert "lookup limit exceeded" in read_error(stream, 1, 0)
 
+    def test_chain_queries(self):
+        self.log.info("E05.header, E05.headers, E05.transaction, E05.tx_proof, E05.tx_position")
+        node = self.nodes[0]
+        args = ["-listen=0", self.port_arg, "-fastprune"]
+        self.restart_node(0, args)
+        call = self.electrum_call
+        genesis = node.getblockhash(0)
+        genesis_header = node.getblockheader(genesis, False)
+        genesis_txid = node.getblock(genesis)["tx"][0]
+        no_txid = "f1" * 32
+
+        with self.session() as client:
+            assert_equal(call(client, "block.header", [0]), genesis_header)
+            assert_equal(call(client, "block.headers", [0, 3]), {"count": 1, "max": 2016, "hex": genesis_header})
+            assert_equal(call(client, "block.headers", [0, 0]), {"count": 0, "max": 2016, "hex": ""})
+            assert_equal(call(client, "block.headers", [1, 3]), {"count": 0, "max": 2016, "hex": ""})
+            assert_equal(call(client, "transaction.id_from_pos", [0, 0, True]), {"tx_hash": genesis_txid, "merkle": []})
+            proof = call(client, "transaction.get_merkle", {"tx_hash": genesis_txid, "height": 0})
+            assert_equal(proof, {"block_height": 0, "merkle": [], "pos": 0})
+            verify_branch(genesis_txid, 0, proof["merkle"], node.getblock(genesis)["merkleroot"])
+            assert "genesis" in call(client, "transaction.get", [genesis_txid], error=2)
+            assert "-txindex" in call(client, "transaction.get", [no_txid], error=2)
+            call(client, "block.header", [1], error=2)
+            call(client, "transaction.get_merkle", [no_txid, 1], error=2)
+            for method, params in (
+                ("block.header", []), ("block.header", [-1]), ("block.header", [1.0]),
+                ("block.header", {"height": 0, "checkpoint": 0}), ("block.header", [0, None]),
+                ("block.headers", [0, -1]), ("block.headers", [0, 1 << 64]), ("block.headers", [0, 1, 1]),
+                ("transaction.get", ["bad"]), ("transaction.get", [no_txid, 1]),
+                ("transaction.get_merkle", [no_txid, -1]), ("transaction.id_from_pos", [0, -1]),
+                ("transaction.id_from_pos", [0, 1]), ("transaction.id_from_pos", [0, 0, None]),
+            ):
+                call(client, method, params, error=-32602)
+
+        wallet = MiniWallet(node, tag_name="electrum-tx-proof")
+        hashes = [genesis, *self.generate(wallet, 104)]
+        txs = [wallet.create_self_transfer(confirmed_only=True) for _ in range(2)]
+        for tx in txs:
+            assert_equal(node.sendrawtransaction(tx["hex"]), tx["txid"])
+        txid = txs[-1]["txid"]
+        with self.session() as client:
+            assert_equal(call(client, "transaction.get", [txid]), txs[-1]["hex"])
+            assert_equal(call(client, "transaction.get", {"tx_hash": txid, "verbose": True}), node.getrawtransaction(txid, True))
+
+        block_hash = self.generateblock(node, wallet.get_address(), [tx["txid"] for tx in txs])["hash"]
+        block = node.getblock(block_hash)
+        height = block["height"]
+        assert_equal(block["tx"][1:], [tx["txid"] for tx in txs])
+        with self.session() as client:
+            assert "-txindex" in call(client, "transaction.get", [txid], error=2)
+            for pos, entry in enumerate(block["tx"]):
+                proof = call(client, "transaction.get_merkle", [entry, height])
+                assert_equal(proof["block_height"], height)
+                assert_equal(proof["pos"], pos)
+                verify_branch(entry, pos, proof["merkle"], block["merkleroot"])
+                assert_equal(call(client, "transaction.id_from_pos", {"height": height, "tx_pos": pos, "merkle": True}),
+                             {"tx_hash": entry, "merkle": proof["merkle"]})
+                assert_equal(call(client, "transaction.id_from_pos", [height, pos]), entry)
+            assert_equal(proof["merkle"][0], txid)  # The third leaf is duplicated.
+            call(client, "transaction.get_merkle", [txid, height - 1], error=2)
+            call(client, "transaction.id_from_pos", [height, 3], error=-32602)
+
+        self.restart_node(0, [*args, "-txindex"])
+        self.wait_until(lambda: node.getindexinfo("txindex")["txindex"]["synced"])
+        with self.session() as client:
+            assert_equal(call(client, "transaction.get", [txid]), txs[-1]["hex"])
+            assert_equal(call(client, "transaction.get", [txid, True]), node.getrawtransaction(txid, True))
+            call(client, "transaction.get", [no_txid], error=2)
+            before = call(client, "block.header", [height - 1, height])
+            assert_equal(before["root"], merkle_root([*hashes, block_hash]))
+
+            node.invalidateblock(block_hash)
+            replaced = self.generateblock(node, wallet.get_address(), [])["hash"]
+            hashes.append(replaced)
+            assert replaced != block_hash
+            new_header = node.getblockheader(replaced, False)
+            assert_equal(call(client, "block.header", [height]), new_header)
+            after = call(client, "block.header", [height - 1, height])
+            assert_equal(after["header"], before["header"])
+            assert_equal(after["root"], merkle_root(hashes))
+            assert after["root"] != before["root"]
+            call(client, "transaction.get_merkle", [txid, height], error=2)
+            assert_equal(call(client, "transaction.get", [txid, True]), node.getrawtransaction(txid, True))
+            call(client, "transaction.get", [block["tx"][0]], error=2)
+
+        self.log.info("E05.header_proof, E05.odd_merkle, E05.endianness: protocol versions and checkpoint bounds")
+        hashes.extend(self.generate(wallet, 2019 - node.getblockcount()))
+        assert_equal(len(hashes), 2020)
+        known_headers = [node.getblockheader(value, False) for value in hashes[:9]]
+        for protocol in (None, "1.4", "1.4.1", "1.4.2", "1.4.3", "1.6"):
+            with self.session() as client:
+                if protocol is not None:
+                    sock, stream = client
+                    sock.sendall(frame(dict(VERSION, params=["headers fixture", protocol])))
+                    assert_equal(json.loads(stream.readline())["result"][1], protocol)
+                proof = call(client, "block.header", {"height": 8, "cp_height": 8})
+                assert_equal(proof["header"], known_headers[8])
+                assert_equal(proof["branch"][0], hashes[8])
+                assert_equal(proof["root"], merkle_root(hashes[:9]))
+                verify_branch(hash256(bytes.fromhex(proof["header"]))[::-1].hex(), 8, proof["branch"], proof["root"])
+                response = call(client, "block.headers", {"start_height": 5, "count": 2, "cp_height": 8})
+                assert_equal(response["count"], 2)
+                assert_equal(response["max"], 2016)
+                assert_equal(response["root"], proof["root"])
+                if protocol == "1.6":
+                    assert "hex" not in response
+                    assert_equal(response["headers"], known_headers[5:7])
+                    assert_equal(call(client, "block.headers", [0, 0]), {"count": 0, "max": 2016, "headers": []})
+                else:
+                    assert "headers" not in response
+                    assert_equal(response["hex"], "".join(known_headers[5:7]))
+                verify_branch(hashes[6], 6, response["branch"], response["root"])
+                call(client, "block.header", [9, 8], error=-32602)
+                call(client, "block.headers", [5, 3, 6], error=-32602)
+                assert_equal(call(client, "block.headers", [5, 2, 6])["root"], merkle_root(hashes[:7]))
+
+        with self.session() as client:
+            capped = call(client, "block.headers", [0, 2017, 2019])
+            assert_equal(capped["count"], 2016)
+            assert_equal(len(capped["hex"]), 2016 * 160)
+            assert_equal(capped["root"], merkle_root(hashes))
+            last_header = bytes.fromhex(capped["hex"][-160:])
+            assert_equal(hash256(last_header)[::-1].hex(), hashes[2015])
+            verify_branch(hashes[2015], 2015, capped["branch"], capped["root"])
+            call(client, "block.headers", [0, 2021, 2019], error=-32602)
+            assert_equal(call(client, "block.headers", [2020, 0, 2019]), {"count": 0, "max": 2016, "hex": ""})
+            assert_equal(call(client, "block.headers", [2019, 1 << 62])["count"], 1)
+
+        # History fixtures also exercise listener restarts without txindex.
+        self.restart_node(0, args)
+
+    def test_fee_versions(self):
+        self.log.info("E05.estimate, E05.relayfee, E05.mempool_info, E05.histogram: version gates and empty state")
+        node = self.nodes[0]
+        self.restart_node(0, ["-listen=0", self.port_arg, "-minrelaytxfee=0.00002500", "-incrementalrelayfee=0.00001700"])
+        call = self.electrum_call
+        assert_equal(node.estimatesmartfee(2).get("feerate", -1), -1)
+        for protocol in (None, "1.4", "1.4.1", "1.4.2", "1.4.3", "1.6"):
+            with self.session() as client:
+                sock, stream = client
+                if protocol is not None:
+                    sock.sendall(frame(dict(VERSION, params=["fee fixture", protocol])))
+                    assert_equal(json.loads(stream.readline())["result"][1], protocol)
+                result = call(client, "estimatefee", [2])
+                assert type(result) is int
+                assert_equal(result, -1)
+                assert_equal(call(client, "mempool.get_fee_histogram", []), [])
+                for params in ([], [0], [-1], [1009], [2.0], ["2"]):
+                    call(client, "estimatefee", params, error=-32602)
+
+                if protocol == "1.6":
+                    assert_equal(call(client, "estimatefee", {"number": 2, "mode": "CONSERVATIVE"}), -1)
+                    assert_equal(call(client, "estimatefee", [2, None]), -1)
+                    for mode in (False, 1, "unsupported"):
+                        call(client, "estimatefee", [2, mode], error=-32602)
+                    call(client, "relayfee", [], error=-32601)
+                    info = call(client, "mempool.get_info", {})
+                    native = node.getmempoolinfo()
+                    assert_equal(info, {key: native[key] for key in ("mempoolminfee", "minrelaytxfee", "incrementalrelayfee")})
+                    assert_equal(info, {"mempoolminfee": Decimal("0.00002500"), "minrelaytxfee": Decimal("0.00002500"),
+                                        "incrementalrelayfee": Decimal("0.00001700")})
+                else:
+                    assert_equal(call(client, "relayfee", []), Decimal("0.00002500"))
+                    call(client, "estimatefee", [2, "conservative"], error=-32602)
+                    call(client, "mempool.get_info", [], error=-32601)
+                    call(client, "transaction.broadcast_package", [[]], error=-32601)
+
+    def test_transaction_submission(self):
+        self.log.info("E05.broadcast: Roots fee/burn limits and local rejection without changing block validity")
+        node = self.nodes[0]
+        relay_rate = Decimal("0.00002500")
+        self.restart_node(0, ["-listen=0", self.port_arg, "-fastprune", f"-minrelaytxfee={relay_rate}",
+                              "-incrementalrelayfee=0.00001700", "-acceptnonstdtxn=0"])
+        # Spend early coinbases from the chain fixture. Regtest's short subsidy
+        # intervals leave the current coinbases too small for the large fee cases.
+        wallet = MiniWallet(node, tag_name="electrum-tx-proof")
+        assert_equal(node.getrawmempool(), [])
+        call = self.electrum_call
+        with self.session() as client:
+            sock, stream = client
+            sock.sendall(frame(dict(VERSION, params=["submission fixture", "1.6"])))
+            assert_equal(json.loads(stream.readline())["result"][1], "1.6")
+            for method in ("sendrawtransaction", "submitpackage", "estimatesmartfee", "getmempoolinfo",
+                           "blockchain.transaction.testmempoolaccept", "mempool.recent"):
+                sock.sendall(frame(dict(PING, method=method)))
+                read_error(stream, -32601, 0)
+
+            for malformed in ([], ["fake"], [42], {"hexstring": "00"}):
+                call(client, "transaction.broadcast", malformed, error=-32602)
+            for malformed in ([], [[]], [["00"]], [{"raw_txs": ["00"]}], [["00"] * 26]):
+                call(client, "transaction.broadcast_package", malformed, error=-32602)
+
+            low_fee = wallet.create_self_transfer(fee_rate=Decimal("0.00001000"), confirmed_only=True)
+            assert_raises_rpc_error(-26, "min relay fee not met", node.sendrawtransaction, low_fee["hex"])
+            assert "min relay fee not met" in call(client, "transaction.broadcast", [low_fee["hex"]], error=2)
+            high_fee = wallet.create_self_transfer(fee=Decimal("0.10"), confirmed_only=True)
+            assert "Fee exceeds maximum" in call(client, "transaction.broadcast", [high_fee["hex"]], error=2)
+
+            burn = wallet.create_self_transfer(confirmed_only=True)["tx"]
+            burn.vout[0].nValue -= 1
+            burn.vout.append(CTxOut(1, CScript([OP_RETURN])))
+            assert "Unspendable output" in call(client, "transaction.broadcast", [burn.serialize().hex()], error=2)
+            rejected = wallet.create_self_transfer(confirmed_only=True)["tx"]
+            rejected.vout.extend([CTxOut(0, CScript([OP_RETURN, b"one"])), CTxOut(0, CScript([OP_RETURN, b"two"]))])
+            raw_rejected = rejected.serialize().hex()
+            assert_raises_rpc_error(-26, "multi-op-return", node.sendrawtransaction, raw_rejected)
+            assert "multi-op-return" in call(client, "transaction.broadcast", [raw_rejected], error=2)
+            assert_equal(node.getrawmempool(), [])
+            accepted_block = self.generateblock(node, wallet.get_address(), [raw_rejected])["hash"]
+            assert rejected.txid_hex in node.getblock(accepted_block)["tx"]
+
+            small = wallet.create_self_transfer(fee_rate=Decimal("0.00005000"), confirmed_only=True)
+            assert_equal(call(client, "transaction.broadcast", {"raw_tx": small["hex"]}), small["txid"])
+            assert_equal(call(client, "transaction.broadcast", [small["hex"]]), small["txid"])
+            with self.session() as (legacy_sock, legacy_stream):
+                legacy_sock.sendall(frame({"method": "blockchain.transaction.broadcast", "params": [small["hex"]], "id": 0}))
+                assert_equal(json.loads(legacy_stream.readline()), {"result": small["txid"], "error": None, "id": 0})
+            assert_equal(node.getrawmempool(), [small["txid"]])
+
+            self.log.info("E05.histogram: base fees, BIP141 virtual bytes, a full bin and a remainder")
+            large = [wallet.create_self_transfer_multi(confirmed_only=True, num_outputs=1500, fee_per_output=1200) for _ in range(2)]
+            for tx in large:
+                assert_equal(call(client, "transaction.broadcast", [tx["hex"]]), tx["txid"])
+            # Operator fee deltas influence admission, while the histogram reports fees actually paid.
+            node.prioritisetransaction(small["txid"], fee_delta=100000)
+
+            def histogram_rate(entry):
+                deci = int(entry["fee"] * COIN * 10) // entry["tx"].get_vsize()
+                return Decimal(deci) / 10
+
+            expected_high = min(histogram_rate(tx) for tx in large)
+            expected_high_size = sum(tx["tx"].get_vsize() for tx in large)
+            assert expected_high_size >= 100000
+            assert all(tx["tx"].get_vsize() < 100000 for tx in large)
+            assert expected_high > histogram_rate(small)
+            assert_equal(call(client, "mempool.get_fee_histogram", []),
+                         [[expected_high, expected_high_size], [histogram_rate(small), small["tx"].get_vsize()]])
+            self.generate(wallet, 1)
+
+            self.log.info("E05.package: accepted, malformed and partially accepted packages")
+            parent, child = wallet.create_self_transfer_chain(chain_length=2, utxo_to_spend=wallet.get_utxo(confirmed_only=True))
+            package = [parent["hex"], child["hex"]]
+            assert "package topology disallowed" in call(client, "transaction.broadcast_package", [package[::-1]], error=2)
+            assert_equal(node.getrawmempool(), [])
+            assert_equal(call(client, "transaction.broadcast_package", {"raw_txs": package}), {"success": True})
+            assert_equal(set(node.getrawmempool()), {parent["txid"], child["txid"]})
+            assert_equal(call(client, "transaction.broadcast_package", [package, True]), node.submitpackage(package))
+
+            parent, child = wallet.create_self_transfer_chain(chain_length=2, utxo_to_spend=wallet.get_utxo(confirmed_only=True))
+            child["tx"].version = 0xffffffff
+            bad_child = child["tx"]
+            partial = [parent["hex"], bad_child.serialize().hex()]
+            assert bad_child.txid_hex != bad_child.wtxid_hex
+            compact = call(client, "transaction.broadcast_package", [partial])
+            assert_equal(compact, {"success": False, "errors": [{"txid": bad_child.txid_hex, "error": "version"}]})
+            verbose = call(client, "transaction.broadcast_package", [partial, True])
+            assert_equal(verbose, node.submitpackage(partial))
+            assert_equal(verbose["tx-results"][bad_child.wtxid_hex], {"txid": bad_child.txid_hex, "error": "version"})
+            assert parent["txid"] in node.getrawmempool()
+            assert bad_child.txid_hex not in node.getrawmempool()
+
+            # Notifications execute admission while the next response is still the ping.
+            notification = wallet.create_self_transfer(confirmed_only=True)
+            sock.sendall(frame({"jsonrpc": "2.0", "method": "blockchain.transaction.broadcast", "params": [notification["hex"]]}) + frame(PING))
+            assert_equal(json.loads(stream.readline()), reply())
+            assert notification["txid"] in node.getrawmempool()
+            self.generate(wallet, 1)
+            assert_equal(call(client, "mempool.get_fee_histogram", []), [])
+
+            self.log.info("E05.estimate: train native estimator and compare numeric BTC/kvB results")
+            for _ in range(6):
+                for _ in range(24):
+                    tx = wallet.create_self_transfer(fee_rate=Decimal("0.0004"), confirmed_only=True)
+                    node.sendrawtransaction(tx["hex"])
+                self.generate(wallet, 1)
+            for mode in (None, "economical", "conservative"):
+                args = [2] if mode is None else [2, mode]
+                rate = node.estimatesmartfee(*args)["feerate"]
+                assert rate >= relay_rate
+                assert_equal(call(client, "estimatefee", args), rate)
+
+    def test_pruned_chain_queries(self):
+        self.log.info("E05.unavailable: active headers survive pruning while proofs require block data")
+        node = self.nodes[0]
+        height = 2
+        block_hash = node.getblockhash(height)
+        header = node.getblockheader(block_hash, False)
+        txid = node.getblock(block_hash)["tx"][0]
+        self.restart_node(0, ["-listen=0", self.port_arg, "-fastprune", "-prune=1"])
+        assert node.pruneblockchain(400) >= height
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", node.getblock, block_hash)
+        with self.session() as client:
+            assert_equal(self.electrum_call(client, "block.header", [height]), header)
+            for method, params in (("transaction.get_merkle", [txid, height]), ("transaction.id_from_pos", [height, 0])):
+                assert "Block data is unavailable" in self.electrum_call(client, method, params, error=2)
+
     def test_shutdown(self):
         self.log.info("E03.shutdown: close sessions with incomplete input and an unread large reply")
         with self.session() as (partial, stream), socket.socket() as slow_reader:
@@ -504,8 +830,12 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         self.test_versions()
         self.test_framing_and_errors()
         self.test_batches_and_notifications()
+        self.test_fee_versions()
+        self.test_chain_queries()
+        self.test_transaction_submission()
         self.test_script_queries()
         self.test_history_limits()
+        self.test_pruned_chain_queries()
         self.test_shutdown()
 
 
