@@ -995,7 +995,7 @@ bool SameView(const ScriptHistoryView& first, const ScriptHistoryView& second)
 class HistoryFence
 {
 public:
-    bool Ready(ValidationSignals& signals, const ScriptHistoryView& view)
+    bool Ready(ValidationSignals& signals, const ScriptHistoryView& view) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
         LOCK(m_mutex);
         if (m_pending && m_pending->done->load()) {
@@ -1726,8 +1726,13 @@ void ElectrumServer::Run(const Sock& listener, NodeContext& node, bool test_mode
     HistoryFence history_fence;
     Limits limits;
     struct Worker {
-        std::shared_ptr<std::atomic<bool>> done;
-        std::jthread thread;
+        std::shared_ptr<std::atomic<bool>> done{std::make_shared<std::atomic<bool>>(false)};
+        std::thread thread;
+
+        ~Worker()
+        {
+            if (thread.joinable()) thread.join();
+        }
     };
     std::list<Worker> workers;
     try {
@@ -1753,9 +1758,9 @@ void ElectrumServer::Run(const Sock& listener, NodeContext& node, bool test_mode
 #endif
             // Allocate the list entry before starting the thread. All workers
             // finish before their shared budgets, fence, and test hooks die.
-            auto& worker{workers.emplace_back(std::make_shared<std::atomic<bool>>(false), std::jthread{})};
+            auto& worker{workers.emplace_back()};
             try {
-                worker.thread = std::jthread{[&, done = worker.done, socket = std::move(sock)]() mutable {
+                worker.thread = std::thread{[&, done = worker.done, socket = std::move(sock)]() mutable {
                     try {
                         util::ThreadRename("electrumclient");
                         Client{*socket, node, barriers, history_fence, limits, *m_peers, *m_interrupted, test_mode}.Run(*m_events);

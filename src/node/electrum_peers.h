@@ -30,11 +30,11 @@ public:
         const ArgsManager& args, UniValue features, bool allow_test_addresses);
     ~ElectrumPeers();
 
-    void Start();
+    void Start() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     void Interrupt();
     UniValue Features(bool protocol_1_7) const;
-    UniValue List() const;
-    bool Add(const UniValue& features);
+    UniValue List() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    bool Add(const UniValue& features) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -47,7 +47,7 @@ private:
     };
 
     ElectrumPeers(UniValue features, std::vector<Peer> peers);
-    void Run();
+    void Run() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     UniValue Verify(const CService& address) const;
 
     const UniValue m_features;
