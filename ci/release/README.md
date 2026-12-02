@@ -197,13 +197,14 @@ It snapshots the checked bytes and curated notes, refreshes remote tag/canonical
 identities and paginated release inventory, then calls only
 `gh release create --draft --verify-tag`. Any existing draft/public release or
 network ambiguity fails closed; no clobber/update/deletion/replacement exists.
-The notes add the actual fresh build run/source and distinguish manifest, Git
-and platform signatures. `contrib/release/release-notes.md` is the reviewed
-curated template. Open with the exact Core base and what operators gain.
-Put new changes under “Changes since” and older features under “Inherited
-from”. Update the version headings and package table for each release, and
-keep the #24/#25 contributor credit. The draft helper adds “Authenticated
-origin” using the verified key fingerprint, build commit and Actions run.
+Use the template from `main` when preparing a release branch. Fill in the
+`{{...}}` fields in `contrib/release/release-notes.md` in the release source
+commit. Open with the exact Core base and what operators gain.
+Repeat the change headings as needed. Keep the package table, inherited
+changes and upgrade notes when they apply. Use absolute URLs for links in
+the draft. The draft helper appends “Authenticated origin” with the public
+key download, signature verification commands, build commit, Actions run
+and platform signature details.
 
 The older `create-draft.py` remains a validation/unsigned-packet utility and
 shares its fail-closed guards with the signed CI path. It is not the normal

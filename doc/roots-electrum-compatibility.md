@@ -5,9 +5,10 @@ Electrum service on Roots 32.1. It is not a statement of shipped support.
 The baseline is `b12bd452ab11a3bfc0068d15165feadec745e68e`, including released
 Roots.3 and exact Core v32.1. It has `txospenderindex`, but no script-history
 index or Electrum listener. L2 must preserve existing spender-index data and
-RPC behavior while adding the merged upstream history backend. Archival blocks,
-`txoscriptindex`, `txospenderindex`, and `txindex` are required for the
-enabled service. L8 defines readiness and missing-data errors.
+RPC behavior while backporting the history backend from the pinned provisional
+head of Bitcoin Core PR #36629. Archival blocks, `txoscriptindex`,
+`txospenderindex`, and `txindex` are required for the enabled service. L8
+defines readiness and missing-data errors.
 
 ## Immutable references and targets
 
