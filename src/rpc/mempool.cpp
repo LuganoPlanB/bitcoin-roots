@@ -382,15 +382,9 @@ static RPCMethod testmempoolaccept()
             }
 
             NodeContext& node = EnsureAnyNodeContext(request.context);
-            CTxMemPool& mempool = EnsureMemPool(node);
-            ChainstateManager& chainman = EnsureChainman(node);
-            Chainstate& chainstate = chainman.ActiveChainstate();
-            const PackageMempoolAcceptResult package_result = [&] {
-                LOCK(::cs_main);
-                if (txns.size() > 1) return ProcessNewPackage(chainstate, mempool, txns, /*test_accept=*/true, /*client_maxfeerate=*/{});
-                return PackageMempoolAcceptResult(txns[0]->GetWitnessHash(),
-                                                  chainman.ProcessTransaction(txns[0], /*test_accept=*/true));
-            }();
+            EnsureMemPool(node);
+            EnsureChainman(node);
+            const auto package_result{node::TestMempoolAccept(node, txns)};
 
             UniValue rpc_result(UniValue::VARR);
             // We will check transaction fees while we iterate through txns in order. If any transaction fee

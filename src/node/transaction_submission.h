@@ -25,6 +25,9 @@ struct NodeContext;
 /** Whether any provably unspendable output exceeds the client burn limit. */
 bool ExceedsMaxBurnAmount(std::span<const CTxOut> outputs, CAmount max_burn_amount);
 
+/** Run native admission checks without submitting or relaying any transaction. */
+PackageMempoolAcceptResult TestMempoolAccept(NodeContext& node, const Package& txns);
+
 /** Select the configured relay path for a standalone raw transaction. */
 util::Expected<TxBroadcast, std::string> RawTransactionBroadcastMethod(const ArgsManager& args);
 

@@ -167,6 +167,19 @@ TransactionError BroadcastTransaction(NodeContext& node,
     return TransactionError::OK;
 }
 
+PackageMempoolAcceptResult TestMempoolAccept(NodeContext& node, const Package& txns)
+{
+    Assert(!txns.empty());
+    LOCK(::cs_main);
+    auto& chainman{*node.chainman};
+    if (txns.size() > 1) {
+        return ProcessNewPackage(chainman.ActiveChainstate(), *node.mempool, txns,
+                                 /*test_accept=*/true, /*client_maxfeerate=*/{});
+    }
+    return PackageMempoolAcceptResult(txns.front()->GetWitnessHash(),
+                                      chainman.ProcessTransaction(txns.front(), /*test_accept=*/true));
+}
+
 util::Expected<PackageMempoolAcceptResult, PackageSubmissionError> SubmitPackage(
     NodeContext& node, const Package& txns, std::optional<CFeeRate> client_maxfeerate)
 {

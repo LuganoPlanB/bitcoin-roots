@@ -4,6 +4,7 @@
 
 #include <node/electrum_history.h>
 
+#include <chain.h>
 #include <crypto/sha256.h>
 #include <span.h>
 #include <util/strencodings.h>
@@ -34,18 +35,32 @@ bool HistoryOrder(const PositionedEntry& a, const PositionedEntry& b)
     if (a.entry.height != b.entry.height) return a.entry.height > b.entry.height;
     return a.entry.tx_hash < b.entry.tx_hash;
 }
-} // namespace
 
-util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
+util::Expected<ScriptHistory, ScriptHistoryError> ReadHistory(
     const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync)
 {
     auto history{FindScriptHistory(node, {.script_hashes = {script_hash},
                                          .require_complete = true,
                                          .wait_for_index_sync = wait_for_index_sync})};
-    if (!history) return util::Unexpected{std::move(history).error()};
-    if (!history->pruned_blocks.empty()) {
+    if (history && !history->pruned_blocks.empty()) {
         return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::UNAVAILABLE, "Script history block data has been pruned."}};
     }
+    return history;
+}
+
+int32_t Height(const ScriptHistory& history, const CTransaction& tx,
+               const std::optional<ScriptHistoryTransaction::BlockPosition>& block)
+{
+    if (block) return block->height;
+    return history.mempool.at(tx.GetHash()).has_unconfirmed_inputs ? -1 : 0;
+}
+} // namespace
+
+util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
+    const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync)
+{
+    auto history{ReadHistory(node, script_hash, wait_for_index_sync)};
+    if (!history) return util::Unexpected{std::move(history).error()};
 
     // The backend reconciles receive and spend matches on the same transaction.
     const size_t size{history->matches.size() + history->extra_spenders.size()};
@@ -57,7 +72,7 @@ util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHist
     const auto position{[&](const CTransaction& tx, const std::optional<ScriptHistoryTransaction::BlockPosition>& block) -> PositionedEntry {
         if (block) return {{tx.GetHash().GetHex(), block->height, std::nullopt}, block->tx_offset};
         const auto& mempool{history->mempool.at(tx.GetHash())};
-        return {{tx.GetHash().GetHex(), mempool.has_unconfirmed_inputs ? -1 : 0, mempool.fee}, 0};
+        return {{tx.GetHash().GetHex(), Height(*history, tx, block), mempool.fee}, 0};
     }};
     for (const auto& match : history->matches) {
         auto entry{position(*match.tx, match.block)};
@@ -69,7 +84,9 @@ util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHist
 
     ElectrumScriptHistory result;
     result.history.reserve(size);
+    std::optional<int32_t> latest_height;
     for (auto& [entry, offset, match] : ordered) {
+        if (!entry.fee) latest_height = entry.height; // Confirmed entries are in ascending height order.
         if (match) {
             for (const auto& output : match->outputs) {
                 if (match->IsUnspendable(output.index)) continue;
@@ -88,7 +105,40 @@ util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHist
         }
         result.history.push_back(std::move(entry));
     }
+    if (latest_height) result.latest_block = history->view.block->GetAncestor(*latest_height);
     return result;
+}
+
+util::Expected<ElectrumOutpointStatus, ScriptHistoryError> ReadElectrumOutpointStatus(
+    const NodeContext& node, const COutPoint& outpoint, const uint256& script_hash, bool wait_for_index_sync)
+{
+    auto history{ReadHistory(node, script_hash, wait_for_index_sync)};
+    if (!history) return util::Unexpected{std::move(history).error()};
+
+    // Choose the latest active-chain occurrence if the same txid appears twice.
+    for (auto it{history->matches.rbegin()}; it != history->matches.rend(); ++it) {
+        const auto& match{*it};
+        if (match.tx->GetHash() != outpoint.hash) continue;
+        const auto output{std::ranges::find(match.outputs, outpoint.n, &ScriptHistoryTransaction::Output::index)};
+        if (output == match.outputs.end()) continue;
+
+        ElectrumOutpointStatus result;
+        result.funder_height = Height(*history, *match.tx, match.block);
+        result.spender = output->spending_txid;
+        if (match.block) result.latest_block = history->view.block->GetAncestor(match.block->height);
+        if (!result.spender) return result;
+
+        const auto set_spender_height{[&](const auto& spender) {
+            if (spender.tx->GetHash() != *result.spender) return false;
+            result.spender_height = Height(*history, *spender.tx, spender.block);
+            if (spender.block) result.latest_block = history->view.block->GetAncestor(spender.block->height);
+            return true;
+        }};
+        if (std::ranges::any_of(history->matches, set_spender_height) ||
+            std::ranges::any_of(history->extra_spenders, set_spender_height)) return result;
+        return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::UNAVAILABLE, "Spending transaction unavailable for outpoint status."}};
+    }
+    return ElectrumOutpointStatus{};
 }
 
 std::optional<std::string> ElectrumHistoryStatus(std::span<const ElectrumHistoryEntry> history)

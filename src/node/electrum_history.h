@@ -32,10 +32,21 @@ struct ElectrumScriptHistory {
     std::vector<ElectrumUnspent> unspent;
     CAmount confirmed{0};
     CAmount unconfirmed{0};
+    const CBlockIndex* latest_block{nullptr};
+};
+
+struct ElectrumOutpointStatus {
+    std::optional<int32_t> funder_height;
+    std::optional<Txid> spender;
+    std::optional<int32_t> spender_height;
+    const CBlockIndex* latest_block{nullptr};
 };
 
 util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
     const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync = true);
+
+util::Expected<ElectrumOutpointStatus, ScriptHistoryError> ReadElectrumOutpointStatus(
+    const NodeContext& node, const COutPoint& outpoint, const uint256& script_hash, bool wait_for_index_sync = true);
 
 /** Hash the same ordered entries used by get_history, or return null if empty. */
 std::optional<std::string> ElectrumHistoryStatus(std::span<const ElectrumHistoryEntry> history);

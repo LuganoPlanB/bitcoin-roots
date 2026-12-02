@@ -12,6 +12,7 @@
 #include <consensus/merkle.h>
 #include <core_io.h>
 #include <index/txindex.h>
+#include <index/txoscriptindex.h>
 #include <kernel/chainparams.h>
 #include <kernel/types.h>
 #include <logging.h>
@@ -48,6 +49,7 @@
 #include <future>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
@@ -55,6 +57,7 @@
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace node {
@@ -101,13 +104,16 @@ namespace {
 constexpr size_t MAX_FRAME_SIZE{16 * 1024 * 1024};
 constexpr size_t MAX_BATCH_ITEMS{64};
 constexpr size_t MAX_TEST_SESSIONS{8};
-constexpr size_t MAX_SCRIPT_SUBSCRIPTIONS{2'000};
+constexpr size_t MAX_HISTORY_SUBSCRIPTIONS{2'000};
+constexpr size_t MAX_PONG_PADDING{8'000'000};
 constexpr int MAX_HEADERS{2016};
 constexpr auto POLL_INTERVAL{std::chrono::milliseconds{100}};
 constexpr int SOCKET_OPTION_TRUE{1};
 constexpr std::array<uint32_t, 3> UNSUBSCRIBE_SINCE{1, 4, 2};
 constexpr std::string_view HEADERS_SUBSCRIBE{"blockchain.headers.subscribe"};
 constexpr std::string_view SCRIPTHASH_SUBSCRIBE{"blockchain.scripthash.subscribe"};
+constexpr std::string_view SCRIPTPUBKEY_SUBSCRIBE{"blockchain.scriptpubkey.subscribe"};
+constexpr std::string_view OUTPOINT_SUBSCRIBE{"blockchain.outpoint.subscribe"};
 
 using Version = std::vector<uint32_t>;
 struct ProtocolVersion {
@@ -122,6 +128,7 @@ constexpr std::array TEST_VERSIONS{
     ProtocolVersion{"1.4.2", {1, 4, 2}},
     ProtocolVersion{"1.4.3", {1, 4, 3}},
     ProtocolVersion{"1.6", {1, 6, 0}},
+    ProtocolVersion{"1.7", {1, 7, 0}},
 };
 
 enum class Method {
@@ -129,8 +136,9 @@ enum class Method {
     HEADER, HEADERS, TRANSACTION, TX_MERKLE, TX_POSITION, BROADCAST, BROADCAST_PACKAGE,
     ESTIMATE_FEE, RELAY_FEE, MEMPOOL_INFO, FEE_HISTOGRAM,
     SUBSCRIBE_HEADERS, SUBSCRIBE_SCRIPT, UNSUBSCRIBE_SCRIPT,
+    OUTPOINT_STATUS, SUBSCRIBE_OUTPOINT, UNSUBSCRIBE_OUTPOINT, TEST_MEMPOOL_ACCEPT, MEMPOOL_RECENT,
 };
-enum class Availability { ALL, BEFORE_1_6, SINCE_1_6, SINCE_1_4_2 };
+enum class Availability { ALL, BEFORE_1_6, SINCE_1_6, BEFORE_1_7, ONLY_1_7, LEGACY_UNSUBSCRIBE };
 struct MethodEntry {
     std::string_view name;
     Method handler;
@@ -143,13 +151,22 @@ constexpr std::array METHODS{
     MethodEntry{"server.features", Method::FEATURES},
     MethodEntry{"server.banner", Method::EMPTY_STRING},
     MethodEntry{"server.donation_address", Method::EMPTY_STRING},
-    MethodEntry{"server.ping", Method::PING},
-    MethodEntry{"blockchain.scripthash.get_history", Method::HISTORY, true},
-    MethodEntry{"blockchain.scripthash.get_mempool", Method::MEMPOOL, true},
-    MethodEntry{"blockchain.scripthash.get_balance", Method::BALANCE, true},
-    MethodEntry{"blockchain.scripthash.listunspent", Method::UNSPENT, true},
-    MethodEntry{SCRIPTHASH_SUBSCRIBE, Method::SUBSCRIBE_SCRIPT, true},
-    MethodEntry{"blockchain.scripthash.unsubscribe", Method::UNSUBSCRIBE_SCRIPT, true, Availability::SINCE_1_4_2},
+    MethodEntry{"server.ping", Method::PING, true},
+    MethodEntry{"blockchain.scripthash.get_history", Method::HISTORY, true, Availability::BEFORE_1_7},
+    MethodEntry{"blockchain.scripthash.get_mempool", Method::MEMPOOL, true, Availability::BEFORE_1_7},
+    MethodEntry{"blockchain.scripthash.get_balance", Method::BALANCE, true, Availability::BEFORE_1_7},
+    MethodEntry{"blockchain.scripthash.listunspent", Method::UNSPENT, true, Availability::BEFORE_1_7},
+    MethodEntry{SCRIPTHASH_SUBSCRIBE, Method::SUBSCRIBE_SCRIPT, true, Availability::BEFORE_1_7},
+    MethodEntry{"blockchain.scripthash.unsubscribe", Method::UNSUBSCRIBE_SCRIPT, true, Availability::LEGACY_UNSUBSCRIBE},
+    MethodEntry{"blockchain.scriptpubkey.get_history", Method::HISTORY, true, Availability::ONLY_1_7},
+    MethodEntry{"blockchain.scriptpubkey.get_mempool", Method::MEMPOOL, true, Availability::ONLY_1_7},
+    MethodEntry{"blockchain.scriptpubkey.get_balance", Method::BALANCE, true, Availability::ONLY_1_7},
+    MethodEntry{"blockchain.scriptpubkey.listunspent", Method::UNSPENT, true, Availability::ONLY_1_7},
+    MethodEntry{SCRIPTPUBKEY_SUBSCRIBE, Method::SUBSCRIBE_SCRIPT, true, Availability::ONLY_1_7},
+    MethodEntry{"blockchain.scriptpubkey.unsubscribe", Method::UNSUBSCRIBE_SCRIPT, true, Availability::ONLY_1_7},
+    MethodEntry{"blockchain.outpoint.get_status", Method::OUTPOINT_STATUS, true, Availability::ONLY_1_7},
+    MethodEntry{OUTPOINT_SUBSCRIBE, Method::SUBSCRIBE_OUTPOINT, true, Availability::ONLY_1_7},
+    MethodEntry{"blockchain.outpoint.unsubscribe", Method::UNSUBSCRIBE_OUTPOINT, true, Availability::ONLY_1_7},
     MethodEntry{"blockchain.block.header", Method::HEADER, true},
     MethodEntry{"blockchain.block.headers", Method::HEADERS, true},
     MethodEntry{HEADERS_SUBSCRIBE, Method::SUBSCRIBE_HEADERS},
@@ -158,10 +175,12 @@ constexpr std::array METHODS{
     MethodEntry{"blockchain.transaction.id_from_pos", Method::TX_POSITION, true},
     MethodEntry{"blockchain.transaction.broadcast", Method::BROADCAST, true},
     MethodEntry{"blockchain.transaction.broadcast_package", Method::BROADCAST_PACKAGE, true, Availability::SINCE_1_6},
+    MethodEntry{"blockchain.transaction.testmempoolaccept", Method::TEST_MEMPOOL_ACCEPT, true, Availability::ONLY_1_7},
     MethodEntry{"blockchain.estimatefee", Method::ESTIMATE_FEE, true},
     MethodEntry{"blockchain.relayfee", Method::RELAY_FEE, false, Availability::BEFORE_1_6},
     MethodEntry{"mempool.get_info", Method::MEMPOOL_INFO, false, Availability::SINCE_1_6},
     MethodEntry{"mempool.get_fee_histogram", Method::FEE_HISTOGRAM},
+    MethodEntry{"mempool.recent", Method::MEMPOOL_RECENT, false, Availability::ONLY_1_7},
 };
 
 std::optional<Version> ParseVersion(const UniValue& value)
@@ -193,22 +212,38 @@ UniValue ErrorReply(int code, const char* message, const UniValue& id = NullUniV
     return JSONRPCReplyObj(NullUniValue, JSONRPCError(code, message), id, version);
 }
 
-std::pair<uint256, std::string> ReadScriptHash(const UniValue& params)
+uint256 HashScriptPubKey(const UniValue& argument)
 {
-    const auto& argument{params.isObject() ? params["scripthash"] : params[0]};
+    if (!argument.isStr() || (!argument.get_str().empty() && !IsHex(argument.get_str()))) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a hexadecimal scriptPubKey");
+    }
+    const auto bytes{ParseHex(argument.get_str())};
+    return txoscriptindex::Sha256ScriptPubKey(CScript{bytes.begin(), bytes.end()});
+}
+
+std::pair<uint256, std::string> ReadScript(const UniValue& params, bool scriptpubkey)
+{
+    const auto& argument{params.isObject() ? params[scriptpubkey ? "scriptpubkey" : "scripthash"] : params[0]};
+    if (scriptpubkey) {
+        if (params.size() != 1) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected one scriptpubkey argument");
+        const auto hash{HashScriptPubKey(argument)};
+        return {hash, hash.GetHex()};
+    }
     const auto script_hash{params.size() == 1 && argument.isStr() ? uint256::FromHex(argument.get_str()) : std::nullopt};
     if (!script_hash) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a 32-byte hexadecimal scripthash");
     return {*script_hash, argument.get_str()};
 }
 
-UniValue ScriptHashResult(Method method, const UniValue& params, const NodeContext& node)
+UniValue HistoryError(const ScriptHistoryError& error, bool scriptpubkey)
 {
-    const auto [script_hash, spelling]{ReadScriptHash(params)};
-    const auto history{ReadElectrumScriptHistory(node, script_hash)};
-    if (!history) {
-        const int code{history.error().kind == ScriptHistoryErrorKind::LIMIT ? 1 : 2};
-        throw JSONRPCError(code, history.error().message);
-    }
+    const int limit_code{scriptpubkey ? 10001 : 1};
+    return JSONRPCError(error.kind == ScriptHistoryErrorKind::LIMIT ? limit_code : 2, error.message);
+}
+
+UniValue ScriptResult(Method method, const UniValue& params, const NodeContext& node, bool scriptpubkey)
+{
+    const auto history{ReadElectrumScriptHistory(node, ReadScript(params, scriptpubkey).first)};
+    if (!history) throw HistoryError(history.error(), scriptpubkey);
 
     if (method == Method::BALANCE) {
         UniValue balance{UniValue::VOBJ};
@@ -237,7 +272,10 @@ UniValue ScriptHashResult(Method method, const UniValue& params, const NodeConte
             rows.push_back(std::move(row));
         }
     }
-    return rows;
+    if (!scriptpubkey) return rows;
+    UniValue result{UniValue::VOBJ};
+    result.pushKV(method == Method::UNSPENT ? "utxos" : "history", std::move(rows));
+    return result;
 }
 
 // Omitted optional arguments are distinct from explicit null values.
@@ -281,6 +319,32 @@ Txid ReadTxid(const UniValue& value)
     const auto hash{value.isStr() ? uint256::FromHex(value.get_str()) : std::nullopt};
     if (!hash) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a 32-byte hexadecimal tx_hash");
     return Txid::FromUint256(*hash);
+}
+
+COutPoint ReadOutpoint(const std::vector<const UniValue*>& args)
+{
+    const auto index{ReadNonNegative(args[1])};
+    if (index > std::numeric_limits<uint32_t>::max()) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "txout_idx exceeds the output index range");
+    }
+    return COutPoint{ReadTxid(*args[0]), static_cast<uint32_t>(index)};
+}
+
+UniValue PingResult(const UniValue& params, bool notification, size_t& padding_budget)
+{
+    const auto args{notification ? ReadArgs(params, {"data"}, 0) : ReadArgs(params, {"pong_len", "data"}, 0)};
+    const auto* data{args.back()};
+    if (data && (!data->isStr() || data->get_str().find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "Expected hexadecimal ping data");
+    }
+    if (notification) return NullUniValue;
+
+    const auto len{ReadNonNegative(args[0])};
+    if (static_cast<uint64_t>(len) > padding_budget) throw JSONRPCError(1, "Requested ping padding exceeds the reply limit");
+    padding_budget -= static_cast<size_t>(len);
+    UniValue result{UniValue::VOBJ};
+    result.pushKV("data", std::string(static_cast<size_t>(len), '0'));
+    return result;
 }
 
 UniValue HashArray(const std::vector<uint256>& hashes)
@@ -523,6 +587,52 @@ UniValue BroadcastPackageResult(NodeContext& node, const UniValue& params)
     return result;
 }
 
+UniValue TestMempoolAcceptResult(NodeContext& node, const UniValue& params)
+{
+    const auto args{ReadArgs(params, {"raw_txs"}, 1)};
+    const auto& raw_txs{*args[0]};
+    if (!raw_txs.isArray() || raw_txs.empty() || raw_txs.size() > MAX_PACKAGE_COUNT) {
+        throw JSONRPCError(RPC_INVALID_PARAMS, strprintf("Expected between 1 and %u raw transactions", MAX_PACKAGE_COUNT));
+    }
+    Package txs;
+    txs.reserve(raw_txs.size());
+    for (const auto& raw : raw_txs.getValues()) {
+        CMutableTransaction decoded;
+        if (!raw.isStr() || !DecodeHexTx(decoded, raw.get_str())) {
+            throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a hex-encoded transaction");
+        }
+        txs.emplace_back(MakeTransactionRef(std::move(decoded)));
+    }
+    RequireMempool(node);
+    const auto tested{TestMempoolAccept(node, txs)};
+    UniValue result{UniValue::VARR};
+    bool max_fee_exceeded{false};
+    for (const auto& tx : txs) {
+        UniValue row{UniValue::VOBJ};
+        row.pushKV("txid", tx->GetHash().GetHex());
+        row.pushKV("wtxid", tx->GetWitnessHash().GetHex());
+        const auto it{tested.m_tx_results.find(tx->GetWitnessHash())};
+        if (!max_fee_exceeded && it != tested.m_tx_results.end()) {
+            const auto& entry{it->second};
+            const bool valid{entry.m_result_type == MempoolAcceptResult::ResultType::VALID};
+            if (valid) {
+                const auto max_fee{DEFAULT_MAX_RAW_TX_FEE_RATE.GetFee(*entry.m_vsize)};
+                max_fee_exceeded = max_fee && *entry.m_base_fees > max_fee;
+            }
+            row.pushKV("allowed", valid && !max_fee_exceeded);
+            if (max_fee_exceeded) {
+                row.pushKV("reason", "max-fee-exceeded");
+            } else if (!valid) {
+                row.pushKV("reason", entry.m_state.ToString());
+            }
+        } else if (tested.m_state.GetResult() == PackageValidationResult::PCKG_POLICY) {
+            row.pushKV("reason", tested.m_state.ToString());
+        }
+        result.push_back(std::move(row));
+    }
+    return result;
+}
+
 UniValue EstimateFeeResult(const NodeContext& node, const UniValue& params, bool supports_mode)
 {
     const auto args{supports_mode ? ReadArgs(params, {"number", "mode"}, 1) : ReadArgs(params, {"number"}, 1)};
@@ -580,6 +690,28 @@ UniValue FeeHistogram(const CTxMemPool& pool)
     return result;
 }
 
+UniValue RecentMempool(const CTxMemPool& pool)
+{
+    constexpr size_t MAX_RECENT_TRANSACTIONS{10};
+    std::vector<std::pair<CTransactionRef, CAmount>> recent;
+    {
+        LOCK(pool.cs);
+        const auto& ordered{pool.mapTx.get<entry_time>()};
+        for (auto it{ordered.rbegin()}; it != ordered.rend() && recent.size() < MAX_RECENT_TRANSACTIONS; ++it) {
+            recent.emplace_back(it->GetSharedTx(), it->GetFee());
+        }
+    }
+    UniValue result{UniValue::VARR};
+    for (const auto& [tx, fee] : recent) {
+        UniValue row{UniValue::VOBJ};
+        row.pushKV("txid", tx->GetHash().GetHex());
+        row.pushKV("fee", fee);
+        row.pushKV("vsize", GetVirtualTransactionSize(*tx));
+        result.push_back(std::move(row));
+    }
+    return result;
+}
+
 ScriptHistoryView ActiveHistoryView(const ChainstateManager& chainman)
 {
     LOCK(cs_main);
@@ -598,6 +730,39 @@ UniValue HeaderStatus(const CBlockIndex& index)
 UniValue ScriptStatus(const std::optional<std::string>& status)
 {
     return status ? UniValue{*status} : NullUniValue;
+}
+
+UniValue OutpointStatusValue(const ElectrumOutpointStatus& status)
+{
+    UniValue result{UniValue::VOBJ};
+    if (status.funder_height) result.pushKV("funder_height", *status.funder_height);
+    if (status.spender) {
+        result.pushKV("spender_txhash", status.spender->GetHex());
+        result.pushKV("spender_height", *status.spender_height);
+    }
+    return result;
+}
+
+using HistorySubscriptionKey = std::variant<uint256, COutPoint>;
+
+struct HistorySubscriptionStatus {
+    UniValue value;
+    // The highest relevant confirmed block commits to the complete preceding
+    // chain. If heights and digest repeat, its identity still detects a reorg.
+    const CBlockIndex* latest_block;
+};
+
+util::Expected<HistorySubscriptionStatus, ScriptHistoryError> ReadSubscriptionStatus(
+    const NodeContext& node, const HistorySubscriptionKey& key, const uint256& script_hash, bool wait_for_index_sync)
+{
+    if (const auto* outpoint{std::get_if<COutPoint>(&key)}) {
+        auto status{ReadElectrumOutpointStatus(node, *outpoint, script_hash, wait_for_index_sync)};
+        if (!status) return util::Unexpected{std::move(status).error()};
+        return HistorySubscriptionStatus{OutpointStatusValue(*status), status->latest_block};
+    }
+    auto history{ReadElectrumScriptHistory(node, script_hash, wait_for_index_sync)};
+    if (!history) return util::Unexpected{std::move(history).error()};
+    return HistorySubscriptionStatus{ScriptStatus(ElectrumHistoryStatus(history->history)), history->latest_block};
 }
 
 UniValue SubscriptionNotification(std::string_view method, UniValue params, JSONRPCVersion version)
@@ -721,23 +886,24 @@ public:
     UniValue Process(std::string_view frame, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision);
     bool Closing() const { return m_closing; }
     UniValue RefreshHeader(const CBlockIndex* tip, uint64_t revision);
-    bool ScriptsDirty(uint64_t revision) const;
-    /** Evaluate at most one script per turn. A transient failure leaves it dirty. */
-    bool RefreshScript(const ScriptHistoryView& view, uint64_t revision, UniValue& notification);
+    bool HistoryDirty(uint64_t revision) const;
+    /** Evaluate at most one history subscription per turn. A transient failure leaves it dirty. */
+    bool RefreshHistory(const ScriptHistoryView& view, uint64_t revision, UniValue& notification);
 
 private:
-    UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision);
+    UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision, size_t& padding_budget);
     UniValue Negotiate(const UniValue& params, bool first_message);
-    UniValue SubscribeScript(const UniValue& params, JSONRPCVersion version, uint64_t revision);
+    UniValue SubscribeHistory(const HistorySubscriptionKey& key, const uint256& script_hash, std::string spelling, JSONRPCVersion version, uint64_t revision);
 
     struct HeaderSubscription {
         const CBlockIndex* tip;
         JSONRPCVersion version;
         uint64_t revision;
     };
-    struct ScriptSubscription {
+    struct HistorySubscription {
+        uint256 script_hash;
         std::string spelling;
-        std::optional<std::string> status;
+        HistorySubscriptionStatus status;
         JSONRPCVersion version;
         uint64_t revision;
     };
@@ -745,10 +911,11 @@ private:
     NodeContext& m_node;
     const TestBarriers& m_test_barriers;
     std::optional<HeaderSubscription> m_header;
-    std::map<uint256, ScriptSubscription> m_scripts;
-    uint256 m_last_script;
-    std::optional<uint64_t> m_settled_script_revision;
+    std::map<HistorySubscriptionKey, HistorySubscription> m_history;
+    HistorySubscriptionKey m_last_history;
+    std::optional<uint64_t> m_settled_history_revision;
     bool m_protocol_1_6{false};
+    bool m_protocol_1_7{false};
     bool m_protocol_1_4_2_or_later{false};
     bool m_first_message{true};
     bool m_version_requested{false};
@@ -765,67 +932,70 @@ UniValue Session::RefreshHeader(const CBlockIndex* tip, uint64_t revision)
     return SubscriptionNotification(HEADERS_SUBSCRIBE, std::move(params), m_header->version);
 }
 
-bool Session::ScriptsDirty(uint64_t revision) const
+bool Session::HistoryDirty(uint64_t revision) const
 {
-    return !m_scripts.empty() && m_settled_script_revision != revision;
+    return !m_history.empty() && m_settled_history_revision != revision;
 }
 
-UniValue Session::SubscribeScript(const UniValue& params, JSONRPCVersion version, uint64_t revision)
+UniValue Session::SubscribeHistory(const HistorySubscriptionKey& key, const uint256& script_hash, std::string spelling, JSONRPCVersion version, uint64_t revision)
 {
-    auto [script_hash, spelling]{ReadScriptHash(params)};
-    if (m_scripts.size() == MAX_SCRIPT_SUBSCRIPTIONS && !m_scripts.contains(script_hash)) {
-        throw JSONRPCError(1, "Too many script subscriptions");
+    if (m_history.size() == MAX_HISTORY_SUBSCRIPTIONS && !m_history.contains(key)) {
+        throw JSONRPCError(1, "Too many history subscriptions");
     }
-    const auto history{ReadElectrumScriptHistory(m_node, script_hash)};
-    if (!history) {
-        const int code{history.error().kind == ScriptHistoryErrorKind::LIMIT ? 1 : 2};
-        throw JSONRPCError(code, history.error().message);
-    }
-    auto status{ElectrumHistoryStatus(history->history)};
-    auto result{ScriptStatus(status)};
+    auto status{ReadSubscriptionStatus(m_node, key, script_hash, /*wait_for_index_sync=*/true)};
+    if (!status) throw HistoryError(status.error(), m_protocol_1_7 && std::holds_alternative<uint256>(key));
+    auto result{status->value};
     m_test_barriers.AfterInitialStatus();
     // The revision was sampled before the history read. Any overlapping
     // event leaves the subscription eligible for another read. Session and
     // socket processing share a thread, so the reply is queued first.
-    m_scripts.insert_or_assign(script_hash, ScriptSubscription{std::move(spelling), std::move(status), version, revision});
+    m_history.insert_or_assign(key, HistorySubscription{script_hash, std::move(spelling), std::move(*status), version, revision});
     return result;
 }
 
-bool Session::RefreshScript(const ScriptHistoryView& view, uint64_t revision, UniValue& notification)
+bool Session::RefreshHistory(const ScriptHistoryView& view, uint64_t revision, UniValue& notification)
 try
 {
-    auto next{m_scripts.upper_bound(m_last_script)};
-    for (size_t remaining{m_scripts.size()}; remaining > 0; --remaining, ++next) {
-        if (next == m_scripts.end()) next = m_scripts.begin();
-        auto& [hash, subscription]{*next};
+    auto next{m_history.upper_bound(m_last_history)};
+    for (size_t remaining{m_history.size()}; remaining > 0; --remaining, ++next) {
+        if (next == m_history.end()) next = m_history.begin();
+        auto& [key, subscription]{*next};
         if (subscription.revision == revision) continue;
 
-        m_last_script = hash;
-        const auto history{ReadElectrumScriptHistory(m_node, hash, /*wait_for_index_sync=*/false)};
+        m_last_history = key;
+        auto status{ReadSubscriptionStatus(m_node, key, subscription.script_hash, /*wait_for_index_sync=*/false)};
         if (view.Check(*m_node.chainman)) return false;
-        if (!history) {
-            if (history.error().kind != ScriptHistoryErrorKind::RETRY) {
-                // Older profiles have no notification error payload. A
+        if (!status) {
+            if (status.error().kind != ScriptHistoryErrorKind::RETRY) {
+                // There is no notification error payload. A
                 // connection close lets the client resubscribe or see the
                 // error on its next request without inventing a status.
-                LogDebug(BCLog::NET, "Electrum subscription failed: %s", history.error().message);
+                LogDebug(BCLog::NET, "Electrum subscription failed: %s", status.error().message);
                 m_closing = true;
             }
             return false;
         }
 
         subscription.revision = revision;
-        auto status{ElectrumHistoryStatus(history->history)};
-        if (status != subscription.status) {
-            subscription.status = std::move(status);
+        const bool changed{status->value.write() != subscription.status.value.write() ||
+                           (m_protocol_1_7 && status->latest_block != subscription.status.latest_block)};
+        subscription.status = std::move(*status);
+        if (changed) {
             UniValue params{UniValue::VARR};
-            params.push_back(subscription.spelling);
-            params.push_back(ScriptStatus(subscription.status));
-            notification = SubscriptionNotification(SCRIPTHASH_SUBSCRIBE, std::move(params), subscription.version);
+            std::string_view method{m_protocol_1_7 ? SCRIPTPUBKEY_SUBSCRIBE : SCRIPTHASH_SUBSCRIBE};
+            if (const auto* outpoint{std::get_if<COutPoint>(&key)}) {
+                method = OUTPOINT_SUBSCRIBE;
+                params.push_back(outpoint->hash.GetHex());
+                params.push_back(outpoint->n);
+            } else {
+                params.push_back(subscription.spelling);
+            }
+            params.push_back(subscription.status.value);
+            notification = SubscriptionNotification(method, std::move(params), subscription.version);
         }
         return true;
     }
-    m_settled_script_revision = revision;
+    m_settled_history_revision = revision;
     return false;
 } catch (const std::exception& err) {
     LogError("Electrum subscription failed: %s", err.what());
@@ -839,7 +1009,7 @@ const std::string& ServerSoftware()
     return software;
 }
 
-UniValue ServerFeatures(const std::string& genesis_hash)
+UniValue ServerFeatures(const std::string& genesis_hash, bool protocol_1_7)
 {
     UniValue result{UniValue::VOBJ};
     result.pushKV("hosts", UniValue{UniValue::VOBJ});
@@ -847,7 +1017,7 @@ UniValue ServerFeatures(const std::string& genesis_hash)
     result.pushKV("server_version", ServerSoftware());
     result.pushKV("protocol_min", std::string{TEST_VERSIONS.front().name});
     result.pushKV("protocol_max", std::string{TEST_VERSIONS.back().name});
-    result.pushKV("hash_function", "sha256");
+    if (!protocol_1_7) result.pushKV("hash_function", "sha256");
     return result;
 }
 
@@ -879,15 +1049,17 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
         if (version.back() == 0) version.pop_back();
         if (version < *min || version > *max) continue;
 
-        if (it->name == "1.6") {
-            if (!first_message) throw JSONRPCError(RPC_INVALID_REQUEST, "Negotiating protocol 1.6 requires the first message");
+        const bool modern{it->name == "1.6" || it->name == "1.7"};
+        if (modern) {
+            if (!first_message) throw JSONRPCError(RPC_INVALID_REQUEST, "Negotiating protocol 1.6 or later requires the first message");
         } else {
             const bool extra_args{params.isObject() ? !std::ranges::all_of(params.getKeys(), IsKnownVersionArg) : params.size() > 2};
             if (extra_args) throw JSONRPCError(RPC_INVALID_PARAMS, "Unexpected server.version arguments");
         }
 
         UniValue result{UniValue::VARR};
-        m_protocol_1_6 = it->name == "1.6";
+        m_protocol_1_6 = modern;
+        m_protocol_1_7 = it->name == "1.7";
         m_protocol_1_4_2_or_later = it->components >= UNSUBSCRIBE_SINCE;
         result.push_back(ServerSoftware());
         result.push_back(std::string{it->name});
@@ -898,7 +1070,7 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
     throw JSONRPCError(RPC_INVALID_PARAMS, "No common Electrum protocol version");
 }
 
-UniValue Session::Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision)
+UniValue Session::Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision, size_t& padding_budget)
 {
     if (!request.isObject()) return ErrorReply(RPC_INVALID_REQUEST, "Request must be an object");
 
@@ -927,7 +1099,9 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         if (handler == METHODS.end() ||
             (m_protocol_1_6 && handler->availability == Availability::BEFORE_1_6) ||
             (!m_protocol_1_6 && handler->availability == Availability::SINCE_1_6) ||
-            (!m_protocol_1_4_2_or_later && handler->availability == Availability::SINCE_1_4_2)) {
+            (m_protocol_1_7 && handler->availability == Availability::BEFORE_1_7) ||
+            (!m_protocol_1_7 && handler->availability == Availability::ONLY_1_7) ||
+            ((!m_protocol_1_4_2_or_later || m_protocol_1_7) && handler->availability == Availability::LEGACY_UNSUBSCRIBE)) {
             throw JSONRPCError(RPC_METHOD_NOT_FOUND, "Method not found");
         }
         if (request.exists("params") && !params.isArray() && !(has_version && params.isObject())) {
@@ -942,18 +1116,23 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
             if (!notification) result = Negotiate(params, first_message);
             break;
         case Method::FEATURES:
-            result = ServerFeatures(genesis_hash);
+            result = ServerFeatures(genesis_hash, m_protocol_1_7);
             break;
         case Method::EMPTY_STRING:
             result = UniValue{""};
             break;
         case Method::PING:
+            if (m_protocol_1_7) {
+                result = PingResult(params, notification, padding_budget);
+            } else if (!params.empty()) {
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Method takes no arguments");
+            }
             break;
         case Method::HISTORY:
         case Method::MEMPOOL:
         case Method::BALANCE:
         case Method::UNSPENT:
-            if (!notification) result = ScriptHashResult(handler->handler, params, m_node);
+            if (!notification) result = ScriptResult(handler->handler, params, m_node, m_protocol_1_7);
             break;
         case Method::HEADER:
         case Method::HEADERS:
@@ -974,6 +1153,9 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         case Method::BROADCAST_PACKAGE:
             result = BroadcastPackageResult(m_node, params);
             break;
+        case Method::TEST_MEMPOOL_ACCEPT:
+            if (!notification) result = TestMempoolAcceptResult(m_node, params);
+            break;
         case Method::ESTIMATE_FEE:
             if (!notification) result = EstimateFeeResult(m_node, params, m_protocol_1_6);
             break;
@@ -986,6 +1168,9 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         case Method::FEE_HISTOGRAM:
             if (!notification) result = FeeHistogram(RequireMempool(m_node));
             break;
+        case Method::MEMPOOL_RECENT:
+            if (!notification) result = RecentMempool(RequireMempool(m_node));
+            break;
         case Method::SUBSCRIBE_HEADERS:
             if (!notification) {
                 const auto* tip{ActiveHistoryView(*m_node.chainman).block};
@@ -995,10 +1180,34 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
             }
             break;
         case Method::SUBSCRIBE_SCRIPT:
-            if (!notification) result = SubscribeScript(params, version, script_revision);
+            if (!notification) {
+                auto [hash, spelling]{ReadScript(params, m_protocol_1_7)};
+                result = SubscribeHistory(hash, hash, std::move(spelling), version, script_revision);
+            }
             break;
         case Method::UNSUBSCRIBE_SCRIPT:
-            if (!notification) result = UniValue{m_scripts.erase(ReadScriptHash(params).first) != 0};
+            if (!notification) result = UniValue{m_history.erase(ReadScript(params, m_protocol_1_7).first) != 0};
+            break;
+        case Method::OUTPOINT_STATUS:
+        case Method::SUBSCRIBE_OUTPOINT:
+            if (!notification) {
+                const auto args{ReadArgs(params, {"tx_hash", "txout_idx", "spk_hint"}, 3)};
+                const auto outpoint{ReadOutpoint(args)};
+                const auto script_hash{HashScriptPubKey(*args[2])};
+                if (handler->handler == Method::SUBSCRIBE_OUTPOINT) {
+                    result = SubscribeHistory(outpoint, script_hash, {}, version, script_revision);
+                } else {
+                    const auto status{ReadElectrumOutpointStatus(m_node, outpoint, script_hash)};
+                    if (!status) throw HistoryError(status.error(), /*scriptpubkey=*/false);
+                    result = OutpointStatusValue(*status);
+                }
+            }
+            break;
+        case Method::UNSUBSCRIBE_OUTPOINT:
+            if (!notification) {
+                const auto outpoint{ReadOutpoint(ReadArgs(params, {"tx_hash", "txout_idx"}, 2))};
+                result = UniValue{m_history.erase(outpoint) != 0};
+            }
             break;
         }
     } catch (UniValue& err) {
@@ -1016,13 +1225,14 @@ UniValue Session::Process(std::string_view frame, const std::string& genesis_has
     const bool first_message{std::exchange(m_first_message, false)};
     UniValue input;
     if (!input.read(frame)) return ErrorReply(RPC_PARSE_ERROR, "Parse error");
-    if (!input.isArray()) return Request(input, first_message, genesis_hash, chain_revision, script_revision);
+    size_t padding_budget{MAX_PONG_PADDING};
+    if (!input.isArray()) return Request(input, first_message, genesis_hash, chain_revision, script_revision, padding_budget);
     if (input.empty()) return ErrorReply(RPC_INVALID_REQUEST, "Empty batch");
     if (input.size() > MAX_BATCH_ITEMS) return ErrorReply(1, "Too many batch items");
 
     UniValue responses{UniValue::VARR};
     for (const auto& entry : input.getValues()) {
-        auto reply{Request(entry, /*first_message=*/false, genesis_hash, chain_revision, script_revision)};
+        auto reply{Request(entry, /*first_message=*/false, genesis_hash, chain_revision, script_revision, padding_budget)};
         if (!reply.isNull()) responses.push_back(std::move(reply));
         if (Closing()) break;
     }
@@ -1192,9 +1402,9 @@ void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std:
                 // At most one generated notification can wait behind a slow
                 // socket. Other changes coalesce in the subscription revisions.
                 auto notification{client.session.RefreshHeader(view.block, chain_revision)};
-                if (notification.isNull() && client.session.ScriptsDirty(script_revision)) {
+                if (notification.isNull() && client.session.HistoryDirty(script_revision)) {
                     history_ready = history_ready || history_fence.Ready(m_validation_signals, view);
-                    if (history_ready && client.session.RefreshScript(view, script_revision, notification)) {
+                    if (history_ready && client.session.RefreshHistory(view, script_revision, notification)) {
                         poll_interval = std::chrono::milliseconds{0};
                     }
                 }

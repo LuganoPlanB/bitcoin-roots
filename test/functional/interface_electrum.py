@@ -12,7 +12,7 @@ import select
 import socket
 import time
 
-from test_framework.blocktools import create_block, create_coinbase
+from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, hash256
 from test_framework.script import CScript, OP_RETURN, OP_TRUE
 from test_framework.test_framework import BitcoinTestFramework
@@ -28,6 +28,8 @@ MAX_BATCH_ITEMS = 64
 SCRIPT_METHODS = ("get_history", "get_mempool", "get_balance", "listunspent")
 HEADER_SUBSCRIBE = "blockchain.headers.subscribe"
 SCRIPT_SUBSCRIBE = "blockchain.scripthash.subscribe"
+SCRIPT_PUBKEY_SUBSCRIBE = "blockchain.scriptpubkey.subscribe"
+OUTPOINT_SUBSCRIBE = "blockchain.outpoint.subscribe"
 
 
 def frame(request):
@@ -160,7 +162,7 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                 "genesis_hash": self.nodes[0].getblockhash(0),
                 "server_version": software,
                 "protocol_min": "1.4",
-                "protocol_max": "1.6",
+                "protocol_max": "1.7",
                 "hash_function": "sha256",
             }))
             for method in ("server.banner", "server.donation_address"):
@@ -178,16 +180,16 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         for requested, selected in (
             ("1.4.0.0", "1.4"), ("1.4.1", "1.4.1"), ("1.4.2", "1.4.2"),
             ("1.4.3", "1.4.3"), (["1.4", "1.5"], "1.4.3"), (["1.5", "1.6.0"], "1.6"),
-            (["1.4", "1.10"], "1.6"),
+            (["1.4", "1.10"], "1.7"), ("1.7.0.0", "1.7"), (["1.6", "1.7"], "1.7"),
         ):
             with self.session() as (sock, stream):
                 sock.sendall(frame(dict(VERSION, params=["test", requested])))
                 assert_equal(json.loads(stream.readline())["result"][1], selected)
                 sock.sendall(frame(VERSION) + frame(PING))
                 read_error(stream, -32600, "version")
-                assert_equal(json.loads(stream.readline()), reply())
+                assert_equal(json.loads(stream.readline()), reply({"data": ""} if selected == "1.7" else None))
 
-        for unsupported in ("1.5", "1.4.4", "1.7"):
+        for unsupported in ("1.5", "1.4.4", "1.7.1"):
             with self.session() as (sock, stream):
                 sock.sendall(frame(dict(VERSION, params=["test", unsupported])))
                 read_error(stream, -32602, "version")
@@ -221,7 +223,7 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                          b'"params":{"protocol_version":"1.6","protocol_version":"1.4"}}\n')
             read_error(stream, -32602, "version")
 
-        for requested in ("1.4", "1.6"):
+        for requested in ("1.4", "1.6", "1.7"):
             with self.session() as (sock, stream):
                 sock.sendall(frame(PING) + frame(dict(VERSION, params=["test", requested])))
                 assert_equal(json.loads(stream.readline()), reply())
@@ -237,6 +239,69 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             assert_equal(len(responses), 2)
             assert_equal(responses[0]["error"]["code"], -32600)
             assert_equal(responses[1], reply())
+
+    def negotiate(self, client, protocol):
+        sock, stream = client
+        sock.sendall(frame(dict(VERSION, params=["1.7 fixture", protocol])))
+        response = json.loads(stream.readline())
+        assert_equal(response, reply([response["result"][0], protocol], "version"))
+        return response["result"][0]
+
+    def test_one_seven_metadata(self):
+        self.log.info("E07.ping, E07.features: per-profile metadata, request padding and silent notifications")
+        added = ["blockchain.scriptpubkey." + method for method in (*SCRIPT_METHODS, "subscribe", "unsubscribe")]
+        added += ["blockchain.outpoint." + method for method in ("get_status", "subscribe", "unsubscribe")]
+        added += ["blockchain.transaction.testmempoolaccept", "mempool.recent"]
+        for protocol in ("1.4", "1.4.1", "1.4.2", "1.4.3", "1.6"):
+            with self.session() as client:
+                sock, stream = client
+                self.negotiate(client, protocol)
+                for method in added:
+                    sock.sendall(frame(dict(PING, method=method)))
+                    read_error(stream, -32601, 0)
+                sock.sendall(frame(dict(PING, method="server.features")))
+                assert_equal(json.loads(stream.readline())["result"]["hash_function"], "sha256")
+                sock.sendall(frame(dict(PING, params=[1])) + frame(PING))
+                read_error(stream, -32602, 0)
+                assert_equal(json.loads(stream.readline()), reply())
+
+        with self.session() as (sock, stream):
+            sock.sendall(frame(dict(VERSION, params={"client_name": "metadata", "protocol_version": "1.7.0", "extra": 1})))
+            software, version = json.loads(stream.readline())["result"]
+            assert_equal(version, "1.7")
+            sock.sendall(frame(dict(PING, method="server.features")))
+            assert_equal(json.loads(stream.readline()), reply({
+                "hosts": {}, "genesis_hash": self.nodes[0].getblockhash(0),
+                "server_version": software, "protocol_min": "1.4", "protocol_max": "1.7",
+            }))
+            for method in (*SCRIPT_METHODS, "subscribe", "unsubscribe"):
+                sock.sendall(frame(script_request(method, ["00" * 32])))
+                read_error(stream, -32601, 0)
+            for params, length in (([], 0), ([5, "aBc"], 5), ({"data": "A", "pong_len": 11}, 11)):
+                sock.sendall(frame(dict(PING, params=params)))
+                padded = json.loads(stream.readline())["result"]["data"]
+                assert_equal(len(padded), length)
+                assert set(padded) <= set("0123456789abcdefABCDEF")
+            for params in ([-1], [1.0], [1, False], [1, "x"], {"unknown": 1}, [0, "", 1]):
+                sock.sendall(frame(dict(PING, params=params)))
+                read_error(stream, -32602, 0)
+            notification = {"jsonrpc": "2.0", "method": "server.ping"}
+            sock.sendall(frame(notification) + frame(dict(notification, params=["abc"]))
+                         + frame([dict(notification, params={"data": "a"}), PING]))
+            assert_equal(json.loads(stream.readline()), [reply({"data": ""})])
+
+            padding_limit = 8_000_000
+            sock.settimeout(30)
+            sock.sendall(frame(dict(PING, params=[padding_limit, "b" * padding_limit])))
+            response = json.loads(stream.readline())["result"]["data"]
+            assert_equal(len(response), padding_limit)
+            assert set(response) <= set("0123456789abcdefABCDEF")
+            sock.sendall(frame(dict(PING, params=[padding_limit + 1])))
+            read_error(stream, 1, 0)
+            sock.sendall(frame([dict(PING, params=[1]), dict(PING, id=1, params=[padding_limit])]))
+            result, limited = json.loads(stream.readline())
+            assert_equal(len(result["result"]["data"]), 1)
+            assert_equal((limited["id"], limited["error"]["code"]), (1, 1))
 
     def test_framing_and_errors(self):
         self.log.info("E03.framing/errors: partial and coalesced frames, malformed input, and size limit")
@@ -612,6 +677,217 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                 "mined_height": height, "block_order": block_order,
             }))
 
+    def test_one_seven_history(self):
+        self.log.info("E07.balance, E07.history, E07.mempool, E07.utxos and E07.scriptpubkey")
+        self.log.info("E07.outpoint_status, E07.outpoint_subscribe and E07.outpoint_unsubscribe")
+        node = self.nodes[0]
+        call = self.electrum_call
+        self.restart_node(0, ["-listen=0", self.port_arg, "-txoscriptindex", "-txospenderindex",
+                              "-electrumtestbarriers", "-persistmempool=0", "-mempoolexpiry=1"])
+        self.wait_for_history_indexes()
+        source = MiniWallet(node, tag_name="electrum-tx-proof")
+        target = MiniWallet(node, tag_name="electrum-one-seven")
+        script = target.get_output_script()
+        script_hex = script.hex()
+        watched = script_hash(script)
+        funding = source.create_self_transfer(confirmed_only=True)["tx"]
+        funding.vout[0].scriptPubKey = script
+        funding_id = funding.txid_hex
+        outpoint = [funding_id, 0]
+        status_args = dict(tx_hash=funding_id, txout_idx=0, spk_hint=script_hex)
+
+        with self.session() as client, self.session() as observer, self.session() as old_client:
+            sock, stream = client
+            self.negotiate(client, "1.7")
+            self.negotiate(observer, "1.7")
+            self.negotiate(old_client, "1.6")
+
+            def queries(history, mempool, confirmed, unconfirmed, utxos):
+                assert_equal(call(client, "scriptpubkey.get_history", [script_hex]), {"history": history + mempool})
+                assert_equal(call(client, "scriptpubkey.get_mempool", [script_hex]), {"history": mempool})
+                assert_equal(call(client, "scriptpubkey.get_balance", {"scriptpubkey": script_hex}),
+                             {"confirmed": confirmed, "unconfirmed": unconfirmed})
+                assert_equal(call(client, "scriptpubkey.listunspent", [script_hex]), {"utxos": utxos})
+
+            def notifications(outpoint_status, *entries):
+                expected = {
+                    SCRIPT_PUBKEY_SUBSCRIBE: subscription_notification(
+                        SCRIPT_PUBKEY_SUBSCRIBE, watched, history_status(*entries) if entries else None),
+                    OUTPOINT_SUBSCRIBE: subscription_notification(OUTPOINT_SUBSCRIBE, *outpoint, outpoint_status),
+                }
+                for _ in range(len(expected)):
+                    event = json.loads(stream.readline())
+                    assert_equal(event, expected.pop(event["method"]))
+
+            queries([], [], 0, 0, [])
+            assert_equal(call(client, "scriptpubkey.get_history", [""]), {"history": []})
+            for args in ([], [1], ["d"], [" 00"], {"spk": script_hex}, [None]):
+                call(client, "scriptpubkey.get_history", args, error=-32602)
+            for args in ([], [funding_id, 0], ["ab", 0, script_hex], [funding_id, -1, script_hex],
+                         [funding_id, 2**32, script_hex], [funding_id, 0, "x"]):
+                call(client, "outpoint.get_status", args, error=-32602)
+            assert_equal(call(observer, "outpoint.get_status", status_args), {})
+            assert_equal(call(client, "outpoint.subscribe", [*outpoint, script_hex]), {})
+            assert_equal(call(client, "scriptpubkey.subscribe", [script_hex.upper()]), None)
+
+            assert_equal(node.sendrawtransaction(funding.serialize().hex()), funding_id)
+            notifications({"funder_height": 0}, (funding_id, 0))
+            assert_equal(call(observer, "outpoint.get_status", status_args), {"funder_height": 0})
+            assert_equal(call(observer, "outpoint.get_status", [funding_id, 1, script_hex]), {})
+            assert_equal(call(observer, "outpoint.unsubscribe", outpoint), False)
+            value = funding.vout[0].nValue
+            funding_fee = int(node.getmempoolentry(funding_id)["fees"]["base"] * COIN)
+            queries([], [history_entry(funding_id, 0, funding_fee)], 0, value,
+                    [unspent(funding_id, 0, 0, value)])
+
+            target.rescan_utxos()
+            spend_fee = 1200
+            spend = target.create_self_transfer(utxo_to_spend=target.get_utxo(txid=funding_id),
+                                                fee=Decimal(spend_fee) / COIN)["tx"]
+            spend.vout[0].scriptPubKey = source.get_output_script()
+            spender_id = node.sendrawtransaction(spend.serialize().hex())
+            mempool_status = {"funder_height": 0, "spender_txhash": spender_id, "spender_height": -1}
+            notifications(mempool_status, (funding_id, 0), (spender_id, -1))
+            queries([], [history_entry(funding_id, 0, funding_fee), history_entry(spender_id, -1, spend_fee)],
+                    0, 0, [])
+            assert_equal(call(observer, "outpoint.get_status", status_args), mempool_status)
+            assert_equal(call(observer, "outpoint.get_status", [spender_id, 0, source.get_output_script().hex()]),
+                         {"funder_height": -1})
+            # A one-shot reader received no pushes, including after funding and spending appeared.
+            assert_equal(select.select([observer[0]], [], [], 0.2)[0], [])
+
+            mined = self.generateblock(node, source.get_address(), [funding_id, spender_id])["hash"]
+            original = node.getblock(mined)
+            height = original["height"]
+            previous = original["previousblockhash"]
+            mined_status = {"funder_height": height, "spender_txhash": spender_id, "spender_height": height}
+            entries = ((funding_id, height), (spender_id, height))
+            notifications(mined_status, *entries)
+            digest = history_status(*entries)
+            assert_equal(call(old_client, "scripthash.subscribe", [watched]), digest)
+            queries([history_entry(*entry) for entry in entries], [], 0, 0, [])
+
+            self.log.info("E07.reorg: the same txids and heights in different blocks must notify only 1.7")
+
+            def prove_funding(block):
+                proof = call(observer, "transaction.get_merkle", [funding_id, height])
+                assert_equal(proof["block_height"], height)
+                verify_branch(funding_id, proof["pos"], proof["merkle"], block["merkleroot"])
+                return proof["merkle"]
+
+            original_branch = prove_funding(original)
+            alternate = create_block(int(previous, 16), create_coinbase(height, script_pubkey=source.get_output_script()),
+                                     ntime=original["time"] + 1, txlist=[funding, spend])
+            # Change the funding proof's coinbase sibling as well as the block header.
+            alternate.vtx[0].vout[0].nValue -= 1
+            add_witness_commitment(alternate)
+            alternate.solve()
+            with self.subscription_barrier("electrum-hold-validation", "Electrum test validation queue paused"):
+                node.invalidateblock(mined)
+                assert_equal(node.submitblock(alternate.serialize().hex()), None)
+                assert_equal(node.getblockcount(), height)
+                assert_equal(node.getbestblockhash(), alternate.hash_hex)
+                assert_equal({row["best_block_height"] for row in node.getindexinfo().values()}, {height})
+                assert_equal(select.select([sock], [], [], 0.2)[0], [])
+            self.wait_for_history_indexes()
+            notifications(mined_status, *entries)
+            replacement_branch = prove_funding(node.getblock(alternate.hash_hex))
+            assert original_branch != replacement_branch
+            assert_equal(call(observer, "outpoint.get_status", status_args), mined_status)
+            assert_equal(call(client, "scriptpubkey.subscribe", [script_hex]), digest)
+            old_client[0].sendall(frame(PING))
+            assert_equal(json.loads(old_client[1].readline()), reply())
+            assert_equal(select.select([old_client[0]], [], [], 0.2)[0], [])
+
+            node.invalidateblock(alternate.hash_hex)
+            node.syncwithvalidationinterfacequeue()
+            notifications(mempool_status, (funding_id, 0), (spender_id, -1))
+            self.log.info("E07.outpoint_subscribe: funding disappears and reappears as unspent after expiry")
+            node.setmocktime(int(time.time()) + 7200)
+            unrelated = source.create_self_transfer(confirmed_only=True)["hex"]
+            node.sendrawtransaction(unrelated)
+            notifications({})
+            node.sendrawtransaction(funding.serialize().hex())
+            notifications({"funder_height": 0}, (funding_id, 0))
+            assert_equal(call(observer, "outpoint.get_status", status_args), {"funder_height": 0})
+
+            self.log.info("E07.unsubscribe: canonical script hash identity and outpoint unsubscribe ordering")
+            assert_equal(call(client, "scriptpubkey.unsubscribe", {"scriptpubkey": script_hex.upper()}), True)
+            assert_equal(call(client, "scriptpubkey.unsubscribe", [script_hex]), False)
+            assert_equal(call(client, "outpoint.unsubscribe", {"tx_hash": funding_id.upper(), "txout_idx": 0}), True)
+            assert_equal(call(client, "outpoint.unsubscribe", outpoint), False)
+            node.sendrawtransaction(spend.serialize().hex())
+            node.syncwithvalidationinterfacequeue()
+            assert_equal(call(observer, "outpoint.get_status", status_args), mempool_status)
+            sock.sendall(frame(PING))
+            assert_equal(json.loads(stream.readline()), reply({"data": ""}))
+            assert_equal(select.select([sock], [], [], 0.2)[0], [])
+            node.setmocktime(0)
+
+    def test_one_seven_mempool(self):
+        self.log.info("E07.accept: ordered native policy parity and unchanged mempool")
+        node = self.nodes[0]
+        call = self.electrum_call
+        self.restart_node(0, ["-listen=0", self.port_arg, "-persistmempool=0", "-acceptnonstdtxn=0"])
+        wallet = MiniWallet(node, tag_name="electrum-tx-proof")
+        self.generate(wallet, 128)
+
+        with self.session() as client:
+            self.negotiate(client, "1.7")
+            for args in ([], [[]], [["malformed"]], [[0]], [["00"] * 26], {"rawtxs": []}):
+                call(client, "transaction.testmempoolaccept", args, error=-32602)
+
+            def parity(raw_txs):
+                state = node.getrawmempool(mempool_sequence=True)
+                expected = node.testmempoolaccept(raw_txs)
+                actual = call(client, "transaction.testmempoolaccept", {"raw_txs": raw_txs})
+                comparable = []
+                for row in actual:
+                    assert set(row) <= {"txid", "wtxid", "allowed", "reason"}
+                    if "reason" in row:
+                        assert row["reason"] and isinstance(row["reason"], str)
+                        assert not row.get("allowed", False)
+                    comparable.append({key: value for key, value in row.items() if key != "reason"})
+                assert_equal(comparable, [{key: row[key] for key in ("txid", "wtxid", "allowed") if key in row}
+                                          for row in expected])
+                assert_equal(node.getrawmempool(mempool_sequence=True), state)
+                return actual
+
+            accepted = [wallet.create_self_transfer(confirmed_only=True) for _ in range(25)]
+            assert_equal([row["allowed"] for row in parity([tx["hex"] for tx in accepted])], [True] * 25)
+            parent, child = wallet.create_self_transfer_chain(chain_length=2, utxo_to_spend=wallet.get_utxo(confirmed_only=True))
+            assert_equal([row["allowed"] for row in parity([parent["hex"], child["hex"]])], [True, True])
+            assert all("allowed" not in row for row in parity([child["hex"], parent["hex"]]))
+            rejected_parent, unchecked_child = wallet.create_self_transfer_chain(
+                chain_length=2, utxo_to_spend=wallet.get_utxo(confirmed_only=True))
+            rejected = rejected_parent["tx"]
+            rejected.vout.extend([CTxOut(0, CScript([OP_RETURN, b"one"])), CTxOut(0, CScript([OP_RETURN, b"two"]))])
+            unchecked_child["tx"].vin[0].prevout.hash = rejected.txid_int
+            assert_equal(parity([rejected.serialize().hex()])[0]["allowed"], False)
+            assert "allowed" not in parity([rejected.serialize().hex(), unchecked_child["tx"].serialize().hex()])[1]
+            # Above the 0.10 BTC/kvB RPC cap, including any policy vsize adjustment.
+            high_fee = wallet.create_self_transfer(confirmed_only=True, fee_rate=Decimal("0.20"))
+            assert_equal(parity([high_fee["hex"]])[0]["allowed"], False)
+
+            self.log.info("E07.recent: newest 10 by entry time, base sats and BIP141 vsize")
+            assert_equal(call(client, "mempool.recent", []), [])
+            call(client, "mempool.recent", [1], error=-32602)
+            base_time = int(time.time())
+            expected = []
+            for i, tx in enumerate(accepted[:12]):
+                node.setmocktime(base_time + i)
+                assert_equal(node.sendrawtransaction(tx["hex"]), tx["txid"])
+                native = node.getmempoolentry(tx["txid"])
+                expected.append({"txid": tx["txid"], "fee": int(native["fees"]["base"] * COIN),
+                                 "vsize": native["vsize_bip141"]})
+                if i == 0:
+                    node.prioritisetransaction(tx["txid"], 0, 5000)
+                    assert_equal(call(client, "mempool.recent", {}), expected)
+            actual = call(client, "mempool.recent", [])
+            assert_equal(sorted(actual, key=lambda row: row["txid"]), sorted(expected[-10:], key=lambda row: row["txid"]))
+            node.setmocktime(0)
+        self.generate(wallet, 1)
+
     def test_history_limits(self):
         self.log.info("E04.limits: 50,000 transactions and 50 MiB of index reads")
         node = self.nodes[0]
@@ -657,19 +933,26 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             append_spends(count)
             remaining -= count
         self.wait_for_history_indexes()
-        with self.session() as (sock, stream):
+        with self.session() as (sock, stream), self.session() as modern:
             sock.settimeout(30)
+            modern[0].settimeout(30)
+            self.negotiate(modern, "1.7")
             sock.sendall(frame(script_request("get_history", [target_hash])))
             history = json.loads(stream.readline())["result"]
             assert_equal(len(history), limit)
             assert_equal(history[0], history_entry(funding.txid_hex, first_height))
             assert_equal(history[-1], history_entry(f"{prev_txid:064x}", height))
+            assert_equal(self.electrum_call(modern, "scriptpubkey.get_history", [script.hex()]), {"history": history})
 
             append_spends(1)
             self.wait_for_history_indexes()
+            self.log.info("E07.history: standardized limit errors for queries and subscription status")
             for method in SCRIPT_METHODS:
                 sock.sendall(frame(script_request(method, [target_hash])))
                 assert "50000 transactions" in read_error(stream, 1, 0)
+            for method in (*SCRIPT_METHODS, "subscribe"):
+                assert "50000 transactions" in self.electrum_call(
+                    modern, "scriptpubkey." + method, [script.hex()], error=10001)
 
             oversized = CScript(bytes([OP_TRUE]) * 900_000)
             for _ in range(59):
@@ -677,6 +960,8 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             self.wait_for_history_indexes()
             sock.sendall(frame(script_request("get_history", [script_hash(oversized)])))
             assert "lookup limit exceeded" in read_error(stream, 1, 0)
+            assert "lookup limit exceeded" in self.electrum_call(
+                modern, "scriptpubkey.get_history", [oversized.hex()], error=10001)
 
     def test_chain_queries(self):
         self.log.info("E05.header, E05.headers, E05.transaction, E05.tx_proof, E05.tx_position")
@@ -1000,12 +1285,15 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         self.test_startup()
         self.test_metadata_and_isolation()
         self.test_versions()
+        self.test_one_seven_metadata()
         self.test_framing_and_errors()
         self.test_batches_and_notifications()
         self.test_fee_versions()
         self.test_chain_queries()
         self.test_transaction_submission()
         self.test_script_queries()
+        self.test_one_seven_mempool()
+        self.test_one_seven_history()
         self.test_history_limits()
         self.test_subscriptions()
         self.test_pruned_chain_queries()
