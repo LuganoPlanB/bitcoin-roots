@@ -8,6 +8,7 @@
 #include <node/script_history.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -43,10 +44,10 @@ struct ElectrumOutpointStatus {
 };
 
 util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
-    const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync = true);
+    const NodeContext& node, const uint256& script_hash, const std::function<void()>& interruption_point);
 
 util::Expected<ElectrumOutpointStatus, ScriptHistoryError> ReadElectrumOutpointStatus(
-    const NodeContext& node, const COutPoint& outpoint, const uint256& script_hash, bool wait_for_index_sync = true);
+    const NodeContext& node, const COutPoint& outpoint, const uint256& script_hash, const std::function<void()>& interruption_point);
 
 /** Hash the same ordered entries used by get_history, or return null if empty. */
 std::optional<std::string> ElectrumHistoryStatus(std::span<const ElectrumHistoryEntry> history);

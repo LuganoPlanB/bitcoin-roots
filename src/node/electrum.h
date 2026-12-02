@@ -17,26 +17,29 @@ class Sock;
 class ValidationSignals;
 
 namespace node {
+class ElectrumPeers;
 struct NodeContext;
 
 /** Owns the listener and all of its Electrum sessions. */
 class ElectrumServer
 {
 public:
-    /** The incomplete protocol is available only to the loopback test harness. */
-    static util::Expected<std::unique_ptr<ElectrumServer>, std::string> StartForTests(uint16_t port, std::string genesis_hash, NodeContext& node);
+    /** The plaintext listener is restricted to loopback. */
+    static util::Expected<std::unique_ptr<ElectrumServer>, std::string> Start(
+        uint16_t port, std::string genesis_hash, NodeContext& node, bool test_mode, bool test_barriers);
     ~ElectrumServer();
 
     void Interrupt();
 
 private:
     class SubscriptionEvents;
-    ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, NodeContext& node);
-    void Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, NodeContext& node) const;
+    ElectrumServer(std::unique_ptr<Sock> listener, std::unique_ptr<ElectrumPeers> peers, NodeContext& node, bool test_mode, bool test_barriers);
+    void Run(const Sock& listener, NodeContext& node, bool test_mode, bool test_barriers) const;
 
     std::shared_ptr<std::atomic<bool>> m_interrupted{std::make_shared<std::atomic<bool>>(false)};
     ValidationSignals& m_validation_signals;
     std::shared_ptr<SubscriptionEvents> m_events;
+    std::unique_ptr<ElectrumPeers> m_peers;
     std::thread m_thread;
 };
 

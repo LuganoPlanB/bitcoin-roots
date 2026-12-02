@@ -96,7 +96,9 @@ bool TxoScriptIndex::CustomAppend(const interfaces::BlockInfo& block)
 }
 
 
-util::Expected<std::vector<ScriptHistoryMatch>, std::string> TxoScriptIndex::Find(const uint256& script_hash, int32_t start_height, int32_t end_height, uint64_t& remaining_bytes) const
+util::Expected<std::vector<ScriptHistoryMatch>, std::string> TxoScriptIndex::Find(
+    const uint256& script_hash, int32_t start_height, int32_t end_height, uint64_t& remaining_bytes,
+    const std::function<void()>& interruption_point, size_t max_matches) const
 {
     if (start_height < 0 || static_cast<uint32_t>(start_height) > txoscriptindex::MAX_HEIGHT || end_height < start_height) return {};
 
@@ -114,6 +116,7 @@ util::Expected<std::vector<ScriptHistoryMatch>, std::string> TxoScriptIndex::Fin
     const std::unique_ptr<CDBIterator> it{m_db->NewIterator()};
     txoscriptindex::DBKey key{prefix, static_cast<uint32_t>(start_height)};
     for (it->Seek(key); it->Valid(); it->Next()) {
+        if (interruption_point) interruption_point();
         uint8_t key_prefix;
         if (!it->GetKey(key_prefix) || key_prefix != txoscriptindex::DB_TXOSCRIPTINDEX) break;
         if (!it->GetKey(key)) return util::Unexpected("Invalid txoscriptindex key");
@@ -172,6 +175,7 @@ util::Expected<std::vector<ScriptHistoryMatch>, std::string> TxoScriptIndex::Fin
         }
         try {
             for (const uint32_t offset : value.offsets) {
+                if (interruption_point) interruption_point();
                 file->seek(uint64_t{block_pos.nPos} + offset, SEEK_SET);
                 auto tx{std::make_shared<const CTransaction>(deserialize, TX_WITH_WITNESS, *file)};
                 const uint64_t tx_bytes{tx->ComputeTotalSize()};
@@ -184,6 +188,9 @@ util::Expected<std::vector<ScriptHistoryMatch>, std::string> TxoScriptIndex::Fin
                     }
                 }
                 if (outputs.empty()) continue;
+                if (max_matches && matches.size() >= max_matches) {
+                    return util::Unexpected{strprintf("Script history index lookup limit exceeded (%u transactions).", max_matches)};
+                }
                 matches.emplace_back(std::move(tx), row_block_hash, height, std::move(outputs), offset);
             }
         } catch (const std::exception& e) {

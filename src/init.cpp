@@ -782,6 +782,12 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-rpcwhitelistdefault", "Sets default behavior for rpc whitelisting. Unless rpcwhitelistdefault is set to 0, if any -rpcwhitelist is set, the rpc server acts as if all rpc users are subject to empty-unless-otherwise-specified whitelists. If rpcwhitelistdefault is set to 1 and no -rpcwhitelist is set, rpc server acts as if all rpc users are subject to empty whitelists.", ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
     argsman.AddArg("-rpcworkqueue=<n>", strprintf("Set the maximum depth of the work queue to service RPC calls (default: %d)", DEFAULT_HTTP_WORKQUEUE), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::RPC);
     argsman.AddArg("-server", "Accept command line and JSON-RPC commands", ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
+    argsman.AddArg("-electrum", "Enable the plaintext Electrum listener on IPv4 loopback. Requires unpruned blocks, -txindex, -txoscriptindex and -txospenderindex (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-electrumport=<port>", "Listen for Electrum clients on this loopback TCP port (default: 50001)", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-electrumpublichost=<host>", "Public Electrum hostname to advertise. Requires an advertised TCP or TLS port", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-electrumpublicsslport=<port>", "Advertise the TLS port of an external Electrum proxy", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-electrumpublictcpport=<port>", "Advertise an independently configured public TCP endpoint", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-electrumpeer=<ip>:<port>", "Verify an operator-configured Electrum TCP peer. Use numeric public addresses, bracket IPv6, and repeat to configure multiple peers", ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::OPTIONS);
     if (can_listen_ipc) {
         argsman.AddArg("-ipcbind=<address>", "Bind to Unix socket address and listen for incoming connections. Valid address values are \"unix\" to listen on the default path, <datadir>/node.sock, or \"unix:/custom/path\" to specify a custom path. Can be specified multiple times to listen on multiple paths. Default behavior is not to listen on any path. If relative paths are specified, they are interpreted relative to the network data directory. If paths include any parent directory components and the parent directories do not exist, they will be created. Enabling this gives local processes that can access the socket unauthenticated RPC access, so it's important to choose a path with secure permissions if customizing this.", ArgsManager::ALLOW_ANY, OptionsCategory::IPC);
     }
@@ -795,9 +801,9 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #endif
 
 #ifdef ENABLE_ELECTRUM_TESTS
-    // The incomplete Electrum profiles have no user-facing enrollment.
     hidden_args.emplace_back("-electrumtestport=<port>");
     hidden_args.emplace_back("-electrumtestbarriers");
+    hidden_args.emplace_back("-electrumtestallowlocalpeers");
 #endif
 
     // Add the hidden options
@@ -1067,6 +1073,17 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         }
 
         g_local_services = ServiceFlags(g_local_services | NODE_COMPACT_FILTERS);
+    }
+
+    if (args.GetBoolArg("-electrum", false)) {
+        if (args.GetIntArg("-prune", 0)) {
+            return InitError(_("Electrum requires unpruned block storage (-prune=0)."));
+        }
+        if (!args.GetBoolArg("-txindex", DEFAULT_TXINDEX) ||
+            !args.GetBoolArg("-txoscriptindex", DEFAULT_TXOSCRIPTINDEX) ||
+            !args.GetBoolArg("-txospenderindex", DEFAULT_TXOSPENDERINDEX)) {
+            return InitError(_("Electrum requires -txindex=1, -txoscriptindex=1, and -txospenderindex=1."));
+        }
     }
 
     if (args.GetIntArg("-prune", 0)) {
@@ -1543,17 +1560,28 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     const ArgsManager& args = *Assert(node.args);
     const CChainParams& chainparams = Params();
 
+    std::optional<uint16_t> electrum_port;
+    bool electrum_test_mode{false};
+    bool electrum_test_barriers{false};
+    if (args.GetBoolArg("-electrum", false)) {
+        const auto port{args.GetArg("-electrumport", "50001")};
+        electrum_port = ToIntegral<uint16_t>(port);
+        if (!electrum_port || *electrum_port == 0) return InitError(InvalidPortErrMsg("-electrumport", port));
+    }
 #ifdef ENABLE_ELECTRUM_TESTS
-    std::optional<uint16_t> electrum_test_port;
     if (const auto port{args.GetArg("-electrumtestport")}) {
         if (chainparams.GetChainType() != ChainType::REGTEST) {
             return InitError(Untranslated("-electrumtestport can only be used with regtest"));
         }
-        electrum_test_port = ToIntegral<uint16_t>(*port);
-        if (!electrum_test_port || *electrum_test_port == 0) {
+        if (electrum_port) return InitError(Untranslated("-electrum and -electrumtestport cannot be combined"));
+        electrum_test_mode = true;
+        electrum_port = ToIntegral<uint16_t>(*port);
+        if (!electrum_port || *electrum_port == 0) {
             return InitError(InvalidPortErrMsg("-electrumtestport", *port));
         }
     }
+    electrum_test_barriers = chainparams.GetChainType() == ChainType::REGTEST && electrum_port.has_value() &&
+                            args.GetBoolArg("-electrumtestbarriers", false);
 #endif
 
     auto opt_max_upload = ParseByteUnits(args.GetArg("-maxuploadtarget", DEFAULT_MAX_UPLOAD_TARGET), ByteUnit::M);
@@ -2209,6 +2237,18 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return;
         }
 
+#ifdef ENABLE_ELECTRUM_TESTS
+        if (electrum_test_barriers) {
+            const auto hold{args.GetDataDirNet() / "electrum-hold-index-sync"};
+            const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{20}};
+            std::error_code error;
+            if (fs::exists(fs::status(hold, error))) LogInfo("Electrum test initial index sync paused");
+            while (!chainman.m_interrupt && std::chrono::steady_clock::now() < deadline && fs::exists(fs::status(hold, error))) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+        }
+#endif
+
         // Start indexes initial sync
         if (!StartIndexBackgroundSync(node)) {
             bilingual_str err_str = _("Failed to start indexes, shutting down…");
@@ -2507,13 +2547,11 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     // ********************************************************* Step 13: finished
 
-#ifdef ENABLE_ELECTRUM_TESTS
-    if (electrum_test_port) {
-        auto server{node::ElectrumServer::StartForTests(*electrum_test_port, chainparams.GetConsensus().hashGenesisBlock.GetHex(), node)};
+    if (electrum_port) {
+        auto server{node::ElectrumServer::Start(*electrum_port, chainparams.GetConsensus().hashGenesisBlock.GetHex(), node, electrum_test_mode, electrum_test_barriers)};
         if (!server) return InitError(Untranslated(server.error()));
         node.electrum = *std::move(server);
     }
-#endif
 
     // At this point, the RPC is "started", but still in warmup, which means it
     // cannot yet be called. Before we make it callable, we need to make sure

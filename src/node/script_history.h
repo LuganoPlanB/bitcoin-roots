@@ -43,6 +43,10 @@ struct ScriptHistoryOptions {
     // A caller that has already fenced validation may retry without draining
     // the queue again if the indexes lose coverage after that fence.
     bool wait_for_index_sync{true};
+    // Zero retains the management RPC's existing mempool snapshot behavior.
+    uint64_t max_mempool_vsize{0};
+    size_t max_mempool_entries{0};
+    size_t max_transactions{0};
 };
 
 struct ScriptHistoryTransaction {
@@ -110,7 +114,8 @@ ScriptHistoryError ScriptHistoryBudgetError(const char* guidance);
  * A changed view produces a retry error without returning a partial result. */
 util::Expected<ScriptHistory, ScriptHistoryError> FindScriptHistory(
     const NodeContext& node, const ScriptHistoryOptions& options,
-    const std::function<void()>& interruption_point = {});
+    const std::function<void()>& interruption_point = {},
+    const std::function<void()>& scan_interrupt = {});
 } // namespace node
 
 #endif // BITCOIN_NODE_SCRIPT_HISTORY_H

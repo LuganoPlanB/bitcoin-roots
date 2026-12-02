@@ -2,14 +2,20 @@
 # Copyright (c) 2026 The Bitcoin Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Exercise the incomplete Electrum protocol on the regtest-only listener."""
+"""Exercise the Electrum protocol and deployment limits on local regtest."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal
+import asyncio
 import hashlib
 import json
+import os
+from pathlib import Path
 import select
 import socket
+import ssl
+import subprocess
+import tempfile
 import time
 
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
@@ -143,10 +149,34 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             occupied.bind(self.address)
             occupied.listen()
             node.assert_start_raises_init_error(
-                ["-listen=0", self.port_arg], "Error: Cannot listen for Electrum tests on",
+                ["-listen=0", self.port_arg], "Error: Cannot listen for Electrum on",
                 match=ErrorMatch.PARTIAL_REGEX,
             )
+        self.test_deployment_startup()
         self.start_node(0, ["-listen=0", self.port_arg])
+
+    def test_deployment_startup(self):
+        self.log.info("E08.availability: startup prerequisites and initial block download")
+        node = self.nodes[0]
+        listener = ["-listen=0", "-electrum=1", f"-electrumport={self.address[1]}"]
+        indexes = ["-txindex=1", "-txoscriptindex=1", "-txospenderindex=1"]
+        for missing in indexes:
+            node.assert_start_raises_init_error(
+                [*listener, *[arg for arg in indexes if arg != missing]],
+                "Error: Electrum requires -txindex=1, -txoscriptindex=1, and -txospenderindex=1.",
+            )
+        node.assert_start_raises_init_error(
+            [*listener, *indexes, "-prune=1"], "Error: Electrum requires unpruned block storage (-prune=0).",
+        )
+        self.start_node(0, [*self.deployment_args, "-mocktime=1660000000"])
+        try:
+            assert node.getblockchaininfo()["initialblockdownload"]
+            with self.session() as client:
+                assert_equal(self.electrum_call(client, "headers.subscribe", [])["height"], 0)
+                self.electrum_call(client, "scripthash.get_history", ["bad hash"], error=-32602)
+                assert "initial block download" in self.electrum_call(client, "scripthash.get_history", ["00" * 32], error=2)
+        finally:
+            self.stop_node(0)
 
     def test_metadata_and_isolation(self):
         self.log.info("E03.metadata/isolation: fixed Electrum dispatch and personal metadata")
@@ -169,8 +199,12 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                 sock.sendall(frame(dict(PING, method=method)))
                 assert_equal(json.loads(stream.readline()), reply(""))
 
+            for method, params, expected in (("server.peers.subscribe", [], []), ("server.add_peer", [{}], False)):
+                sock.sendall(frame(dict(PING, method=method, params=params)))
+                assert_equal(json.loads(stream.readline()), reply(expected))
+
             for method in ("stop", "getblockcount", "getwalletinfo", "dumpprivkey", "getscripthistory",
-                           "blockchain.scriptpubkey.get_history", "server.peers.subscribe"):
+                           "blockchain.scriptpubkey.get_history"):
                 sock.sendall(frame(dict(PING, method=method)))
                 read_error(stream, -32601, 0)
             assert_equal(self.nodes[0].getblockcount(), 0)
@@ -372,12 +406,15 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             read_error(stream, 1)
             assert_equal(json.loads(stream.readline()), reply())
 
-    def wait_for_history_indexes(self):
+    def wait_for_history_indexes(self, *, include_txindex=False):
         node = self.nodes[0]
         height = node.getblockcount()
+        indexes = ["txoscriptindex", "txospenderindex"]
+        if include_txindex:
+            indexes.append("txindex")
         self.wait_until(lambda: node.getindexinfo() == {
             index: {"synced": True, "best_block_height": height}
-            for index in ("txoscriptindex", "txospenderindex")
+            for index in indexes
         })
 
     @contextmanager
@@ -1251,13 +1288,387 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         block_hash = node.getblockhash(height)
         header = node.getblockheader(block_hash, False)
         txid = node.getblock(block_hash)["tx"][0]
-        self.restart_node(0, ["-listen=0", self.port_arg, "-fastprune", "-prune=1"])
+        pruned_args = ["-listen=0", self.port_arg, "-fastprune", "-prune=1"]
+        self.restart_node(0, pruned_args)
         assert node.pruneblockchain(400) >= height
         assert_raises_rpc_error(-1, "Block not available (pruned data)", node.getblock, block_hash)
         with self.session() as client:
+            sock, stream = client
+            sock.sendall(frame(dict(PING, method="server.features")))
+            features = json.loads(stream.readline())["result"]
+            assert "pruning" not in features
             assert_equal(self.electrum_call(client, "block.header", [height]), header)
+            checkpoint = self.electrum_call(client, "block.header", [height, height + 1])
+            assert_equal(checkpoint["header"], header)
+            verify_branch(block_hash, height, checkpoint["branch"], checkpoint["root"])
             for method, params in (("transaction.get_merkle", [txid, height]), ("transaction.id_from_pos", [height, 0])):
-                assert "Block data is unavailable" in self.electrum_call(client, method, params, error=2)
+                assert "has been pruned" in self.electrum_call(client, method, params, error=2)
+            assert "txoscriptindex" in self.electrum_call(client, "scripthash.get_history", ["00" * 32], error=2)
+        self.stop_node(0)
+        node.assert_start_raises_init_error(
+            self.deployment_args, "You need to rebuild the database using -reindex to go back to unpruned mode",
+            match=ErrorMatch.PARTIAL_REGEX,
+        )
+        self.start_node(0, pruned_args)
+
+    def test_index_and_block_availability(self):
+        self.log.info("E08.availability: warming indexes, archive coverage, restart, reorg and a local block file gap")
+        node = self.nodes[0]
+        call = self.electrum_call
+        # Leave a confirmed block that none of the currently disabled indexes
+        # has seen. The opt-in barrier pauses before initial index sync.
+        wallet = MiniWallet(node, tag_name="electrum-availability")
+        funding_hash = self.generate(wallet, 1)[0]
+        funding = node.getblock(funding_hash)
+        txid = funding["tx"][0]
+        height = funding["height"]
+        watched = script_hash(wallet.get_output_script())
+        args = [*self.deployment_args, "-electrumtestbarriers"]
+        self.stop_node(0)
+        with self.subscription_barrier("electrum-hold-index-sync", "Electrum test initial index sync paused",
+                                       lambda: node.start(args)):
+            node.wait_for_rpc_connection(wait_for_import=False)
+            indexes = node.getindexinfo()
+            assert_equal(set(indexes), {"txindex", "txoscriptindex", "txospenderindex"})
+            assert all(not index["synced"] for index in indexes.values())
+            with self.session() as client:
+                assert "syncing" in call(client, "scripthash.get_history", [watched], error=2)
+                assert "syncing" in call(client, "scripthash.subscribe", [watched], error=2)
+                assert "syncing" in call(client, "transaction.get", [txid], error=2)
+                assert_equal(call(client, "headers.subscribe", [])["height"], height)
+                assert_equal(call(client, "transaction.id_from_pos", [height, 0]), txid)
+        self.wait_for_history_indexes(include_txindex=True)
+        self.wait_until(lambda: node.getmempoolinfo()["loaded"])
+
+        def verify_archive(client):
+            assert_equal(call(client, "scripthash.get_history", [watched]), [history_entry(txid, height)])
+            assert_equal(call(client, "transaction.get", [txid]), node.getrawtransaction(txid, False, funding_hash))
+            proof = call(client, "transaction.get_merkle", [txid, height])
+            verify_branch(txid, proof["pos"], proof["merkle"], funding["merkleroot"])
+
+        with self.session() as client:
+            verify_archive(client)
+        self.restart_node(0, args)
+        self.wait_for_history_indexes(include_txindex=True)
+        self.wait_until(lambda: node.getmempoolinfo()["loaded"])
+        with self.session() as client:
+            verify_archive(client)
+            status = history_status((txid, height))
+            assert_equal(call(client, "scripthash.subscribe", [watched]), status)
+            node.invalidateblock(funding_hash)
+            replacement = self.generate(MiniWallet(node, tag_name="electrum-alternate"), 1)[0]
+            node.syncwithvalidationinterfacequeue()
+            self.wait_for_history_indexes(include_txindex=True)
+            assert_equal(json.loads(client[1].readline()), subscription_notification(SCRIPT_SUBSCRIBE, watched, None))
+            assert_equal(call(client, "scripthash.get_history", [watched]), [])
+            call(client, "transaction.get", [txid], error=2)
+            assert_equal(call(client, "transaction.id_from_pos", [height, 0]), node.getblock(replacement)["tx"][0])
+
+            node.invalidateblock(replacement)
+            node.reconsiderblock(funding_hash)
+            node.syncwithvalidationinterfacequeue()
+            self.wait_for_history_indexes(include_txindex=True)
+            assert_equal(json.loads(client[1].readline()), subscription_notification(SCRIPT_SUBSCRIBE, watched, status))
+            verify_archive(client)
+
+        old_block_hash = node.getblockhash(2)
+        old_tx = node.getblock(old_block_hash, 2)["tx"][0]
+        old_hash = script_hash(bytes.fromhex(old_tx["vout"][0]["scriptPubKey"]["hex"]))
+        old_block_file = node.blocks_path / "blk00000.dat"
+        parked = old_block_file.with_suffix(".electrum-fixture")
+        with self.session() as client:
+            old_history = call(client, "scripthash.get_history", [old_hash])
+            assert history_entry(old_tx["txid"], 2) in old_history
+            assert_equal(call(client, "transaction.id_from_pos", [2, 0]), old_tx["txid"])
+            old_block_file.rename(parked)
+            try:
+                assert "local storage" in call(client, "transaction.get_merkle", [old_tx["txid"], 2], error=2)
+                assert "local storage" in call(client, "transaction.id_from_pos", [2, 0], error=2)
+                call(client, "transaction.get", [old_tx["txid"]], error=2)
+                assert "OpenBlockFile failed" in call(client, "scripthash.get_history", [old_hash], error=2)
+                call(client, "scripthash.subscribe", [old_hash], error=2)
+                assert_equal(call(client, "block.header", [2]), node.getblockheader(old_block_hash, False))
+                assert_equal(node.getpeerinfo(), [])
+            finally:
+                parked.rename(old_block_file)
+            assert_equal(call(client, "scripthash.get_history", [old_hash]), old_history)
+            assert_equal(call(client, "transaction.id_from_pos", [2, 0]), old_tx["txid"])
+
+    def test_peer_discovery(self):
+        self.log.info("E08.peers/add_peer: opt-in, numeric address policy and same-network verification")
+        node = self.nodes[0]
+        self.stop_node(0)
+        default = ["-listen=0", self.port_arg]
+        node.assert_start_raises_init_error([*default, "-electrumpublichost=example.com", "-electrumpublicsslport=0"],
+                                            "Error: Invalid port in -electrumpublicsslport.")
+
+        with socket.socket() as seed, socket.socket() as unrelated:
+            for listener in (seed, unrelated):
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(5)
+            host, port = seed.getsockname()
+            node.assert_start_raises_init_error([*default, f"-electrumpeer={host}:{port}"],
+                                                "Error: -electrumpeer requires a public numeric unicast address and explicit TCP port.")
+            args = [*default, "-electrumtestallowlocalpeers", f"-electrumpeer={host}:{port}", "-electrumpublichost=electrum.example",
+                    "-electrumpublicsslport=50002"]
+            for mismatch in ("network", "endpoint", None):
+                self.start_node(0, args)
+                with seed.accept()[0] as incoming, incoming.makefile("rb") as seed_stream, self.session() as (sock, stream):
+                    incoming.settimeout(5)
+                    assert_equal(json.loads(seed_stream.readline()), {"id": 1, "method": "server.features", "params": []})
+                    sock.sendall(frame(dict(PING, method="server.peers.subscribe")))
+                    assert_equal(json.loads(stream.readline()), reply([]))
+                    sock.sendall(frame(dict(PING, method="server.features")))
+                    features = json.loads(stream.readline())["result"]
+                    assert_equal(features["hosts"], {"electrum.example": {"ssl_port": 50002}})
+                    original = {
+                        "hosts": {host: {"tcp_port": port, "ssl_port": port + 1}},
+                        "genesis_hash": node.getblockhash(0),
+                        "server_version": "Synthetic local Electrum peer",
+                        "protocol_min": "1.4", "protocol_max": "1.6", "pruning": 5000,
+                    }
+                    wrong = dict(original, hosts={host: {"tcp_port": unrelated.getsockname()[1]}})
+                    for advert in (wrong, dict(original, genesis_hash="00" * 32)):
+                        sock.sendall(frame(dict(PING, method="server.add_peer", params=[advert])))
+                        assert_equal(json.loads(stream.readline()), reply(False))
+                    sock.sendall(frame(dict(PING, method="server.add_peer", params={"features": original})))
+                    assert_equal(json.loads(stream.readline()), reply(True))
+                    # The tentative reply alone must not publish the peer.
+                    sock.sendall(frame(dict(PING, method="server.peers.subscribe")))
+                    assert_equal(json.loads(stream.readline()), reply([]))
+                    reported = (dict(original, genesis_hash="00" * 32) if mismatch == "network" else
+                                wrong if mismatch == "endpoint" else original)
+                    incoming.sendall(frame({"id": 1, "result": reported, "error": None}))
+                    if mismatch:
+                        assert_equal(seed_stream.readline(), b"")
+                        sock.sendall(frame(dict(PING, method="server.peers.subscribe")))
+                        assert_equal(json.loads(stream.readline()), reply([]))
+                    else:
+                        announcement = json.loads(seed_stream.readline())
+                        assert_equal(announcement, {"id": 2, "method": "server.add_peer", "params": [features]})
+                        assert_equal(select.select([sock, unrelated], [], [], 0.1)[0], [])
+
+                        def listed():
+                            sock.sendall(frame(dict(PING, method="server.peers.subscribe")))
+                            listed_rows = json.loads(stream.readline())["result"]
+                            if listed_rows:
+                                assert_equal(listed_rows, [[host, host, ["v1.6", f"t{port}", f"s{port + 1}", "p5000"]]])
+                            return bool(listed_rows)
+
+                        self.wait_until(listed, timeout=5)
+                    assert_equal(node.getpeerinfo(), [])
+                self.stop_node(0)
+
+            # Shutdown also interrupts verification of a peer that never replies.
+            self.start_node(0, args)
+            with seed.accept()[0] as incoming, incoming.makefile("rb") as seed_stream:
+                incoming.settimeout(5)
+                assert_equal(json.loads(seed_stream.readline())["method"], "server.features")
+                node.stop_node(wait_until_stopped=False)
+                node.wait_until_stopped(timeout=10)
+                assert_equal(seed_stream.readline(), b"")
+
+    def test_tls_termination(self):
+        self.log.info("E08.tls: production listener on loopback behind local TLS termination")
+        node = self.nodes[0]
+        self.start_node(0, self.deployment_args)
+        with self.session() as (sock, stream):
+            sock.sendall(frame(dict(PING, method="server.features")))
+            assert_equal(json.loads(stream.readline())["result"]["hosts"], {})
+        try:
+            if client := os.environ.get("ROOTS_ELECTRUM_TEST_CLIENT"):
+                self.wait_for_history_indexes(include_txindex=True)
+                self.run_tls_client(client, node.getblockcount())
+            else:
+                self.log.info("E08.tls unmodified wallet subcase skipped: ROOTS_ELECTRUM_TEST_CLIENT is unset")
+        finally:
+            self.stop_node(0)
+
+    def run_tls_client(self, client, height):
+        with tempfile.TemporaryDirectory(prefix="electrum-tls.") as directory:
+            config = Path(directory)
+            certificate = config / "cert.pem"
+            key = config / "key.pem"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                 "-keyout", key, "-out", certificate],
+                capture_output=True, check=True, timeout=15,
+            )
+            pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text(encoding="ascii"))).hexdigest()
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls.load_cert_chain(certificate, key)
+            with (self.nodes[0].datadir_path / "electrum-wallet-tls.log").open("wb") as daemon_log:
+                asyncio.run(self.tls_client_exchange(client, config, height, pin, tls, daemon_log))
+
+    async def tls_client_exchange(self, client, config, height, pin, tls, daemon_log):
+        connections = set()
+        tls_versions = []
+
+        async def copy(source, destination):
+            while data := await source.read(64 * 1024):
+                destination.write(data)
+                await destination.drain()
+
+        async def proxy(reader, writer):
+            task = asyncio.current_task()
+            connections.add(task)
+            tls_versions.append(writer.get_extra_info("ssl_object").version())
+            backend = None
+            pumps = []
+            try:
+                backend_reader, backend = await asyncio.open_connection(*self.address)
+                pumps = [asyncio.create_task(copy(reader, backend)), asyncio.create_task(copy(backend_reader, writer))]
+                await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for pump in pumps:
+                    pump.cancel()
+                await asyncio.gather(*pumps, return_exceptions=True)
+                if backend:
+                    backend.close()
+                    await backend.wait_closed()
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except ConnectionError:
+                    pass
+                connections.discard(task)
+
+        async def wallet_command(*args):
+            process = await asyncio.create_subprocess_exec(*command, *args, stdout=asyncio.subprocess.PIPE, stderr=daemon_log)
+            try:
+                stdout, _ = await asyncio.wait_for(process.communicate(), timeout=6)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
+            return process.returncode, stdout
+
+        server = await asyncio.start_server(proxy, "127.0.0.1", 0, ssl=tls, ssl_handshake_timeout=3, ssl_shutdown_timeout=2)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            command = [client, "--regtest", "-D", str(config)]
+            daemon = await asyncio.create_subprocess_exec(
+                *command, "daemon", "--oneserver", "--proxy", "none", "--server", f"127.0.0.1:{port}:s",
+                "--serverfingerprint", pin, stdout=daemon_log, stderr=daemon_log,
+            )
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and daemon.returncode is None:
+                    status, stdout = await wallet_command("getinfo")
+                    if status == 0:
+                        info = json.loads(stdout)
+                        if info["connected"] and info["blockchain_height"] == height:
+                            assert_equal(info["server"], "127.0.0.1")
+                            assert_equal(info["server_height"], height)
+                            assert_equal(info["version"], "4.8.2")
+                            assert_equal(info["network"], "regtest")
+                            assert tls_versions and set(tls_versions) <= {"TLSv1.2", "TLSv1.3"}
+                            self.log.info("E08.tls wallet version %s synced %s headers via %s", info["version"], height, tls_versions[-1])
+                            break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError("Unmodified Electrum wallet did not synchronize through TLS")
+                assert_equal((await wallet_command("stop"))[0], 0)
+                assert_equal(await asyncio.wait_for(daemon.wait(), timeout=5), 0)
+            finally:
+                if daemon.returncode is None:
+                    daemon.kill()
+                    await daemon.wait()
+                for task in tuple(connections):
+                    task.cancel()
+                await asyncio.gather(*connections, return_exceptions=True)
+
+    def test_session_limits(self):
+        self.log.info("E08.limits: bounded query slots, session saturation, deadline and response accounting")
+        node = self.nodes[0]
+        self.start_node(0, ["-listen=0", self.port_arg, "-txoscriptindex", "-txospenderindex", "-electrumtestbarriers", "-persistmempool=0", "-debug=net"])
+        self.wait_for_history_indexes()
+        subscribe = frame(dict(PING, method=SCRIPT_SUBSCRIBE, params=["00" * 32]))
+        with ExitStack() as stack:
+            clients = [stack.enter_context(self.session()) for _ in range(17)]
+            captured = "Electrum test subscription snapshot captured"
+            with self.subscription_barrier("electrum-hold-subscribe", captured, lambda: clients[0][0].sendall(subscribe)):
+                for sock, _ in clients[1:-1]:
+                    with node.assert_debug_log([captured], timeout=3):
+                        sock.sendall(subscribe)
+                probe, stream = clients[-1]
+                probe.sendall(subscribe + frame(PING))
+                assert_equal(read_error(stream, 1, 0), "Electrum query workers are busy")
+                assert_equal(json.loads(stream.readline()), reply())
+                with node.assert_debug_log(["Electrum test subscription cancelled"], timeout=3):
+                    clients[0][0].shutdown(socket.SHUT_RDWR)
+                with node.assert_debug_log([captured], timeout=3):
+                    probe.sendall(subscribe)
+            for _, stream in clients[1:]:
+                assert_equal(json.loads(stream.readline()), reply())
+            for sock, stream in clients[1:]:
+                sock.shutdown(socket.SHUT_WR)
+                assert_equal(stream.read(1), b"")
+
+        with ExitStack() as stack:
+            admitted = []
+            for _ in range(64):
+                sock, stream = stack.enter_context(self.session())
+                sock.sendall(frame(PING))
+                assert_equal(json.loads(stream.readline()), reply())
+                admitted.append((sock, stream))
+            with self.session() as (overflow, _):
+                try:
+                    overflow.sendall(frame(PING))
+                    assert_equal(overflow.recv(1), b"")
+                except ConnectionResetError:
+                    pass
+            for sock, stream in admitted:
+                sock.shutdown(socket.SHUT_WR)
+                assert_equal(stream.read(1), b"")
+        with self.session() as (sock, stream):
+            sock.sendall(frame(PING))
+            assert_equal(json.loads(stream.readline()), reply())
+
+        with self.session() as (partial, stream), socket.socket() as slow_reader:
+            partial.settimeout(15)
+            partial.sendall(frame(PING) + b'{"jsonrpc":"2.0",')
+            assert_equal(json.loads(stream.readline()), reply())
+            slow_reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            slow_reader.settimeout(15)
+            slow_reader.connect(self.address)
+            slow_reader.sendall(frame(dict(PING, id="x" * (MAX_FRAME_SIZE // 2))))
+            assert_equal(slow_reader.recv(1), b"{")
+
+            with self.session() as observer:
+                sock, observer_stream = observer
+                self.negotiate(observer, "1.7")
+                sock.sendall(frame(dict(PING, params=[8_000_000], id="x" * (9 * 1024 * 1024))))
+                try:
+                    assert_equal(observer_stream.read(1), b"")
+                except ConnectionResetError:
+                    pass
+            # Keep the reader stalled while both independent deadlines elapse.
+            with node.assert_debug_log(["Electrum response write deadline expired"], timeout=15):
+                assert_equal(stream.read(1), b"")
+
+    def test_subscription_budget(self):
+        self.log.info("E08.limits: 2000 subscriptions per session and 50000 across sessions")
+        with ExitStack() as stack:
+            subscribers = [stack.enter_context(self.session()) for _ in range(26)]
+            for sock, stream in subscribers[:25]:
+                for offset in range(0, 2000, MAX_BATCH_ITEMS):
+                    keys = range(offset, min(offset + MAX_BATCH_ITEMS, 2000))
+                    sock.sendall(frame([dict(PING, method=SCRIPT_SUBSCRIBE, params=[f"{key:064x}"], id=key) for key in keys]))
+                    assert_equal(json.loads(stream.readline()), [reply(request_id=key) for key in keys])
+            sock, stream = subscribers[0]
+            sock.sendall(frame(dict(PING, method=SCRIPT_SUBSCRIBE, params=["ff" * 32])))
+            assert_equal(read_error(stream, 1, 0), "Too many history subscriptions")
+            observer, observer_stream = subscribers[-1]
+            observer.sendall(frame(dict(PING, method=SCRIPT_SUBSCRIBE, params=["ff" * 32])))
+            assert_equal(read_error(observer_stream, 1, 0), "Electrum subscription budget exhausted")
+            sock.shutdown(socket.SHUT_WR)
+            assert_equal(stream.read(1), b"")
+            observer.sendall(frame(dict(PING, method=SCRIPT_SUBSCRIBE, params=["ff" * 32])))
+            assert_equal(json.loads(observer_stream.readline()), reply())
 
     def test_shutdown(self):
         self.log.info("E03.shutdown: close sessions with incomplete input and an unread large reply")
@@ -1282,6 +1693,8 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             available_port.bind(("127.0.0.1", 0))
             self.address = available_port.getsockname()
         self.port_arg = f"-electrumtestport={self.address[1]}"
+        self.deployment_args = ["-listen=0", "-electrum=1", f"-electrumport={self.address[1]}",
+                                "-txindex=1", "-txoscriptindex=1", "-txospenderindex=1", "-fastprune"]
         self.test_startup()
         self.test_metadata_and_isolation()
         self.test_versions()
@@ -1296,6 +1709,11 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         self.test_one_seven_history()
         self.test_history_limits()
         self.test_subscriptions()
+        self.test_index_and_block_availability()
+        self.test_peer_discovery()
+        self.test_tls_termination()
+        self.test_session_limits()
+        self.test_subscription_budget()
         self.test_pruned_chain_queries()
         self.test_shutdown()
 

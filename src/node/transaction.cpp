@@ -181,7 +181,7 @@ PackageMempoolAcceptResult TestMempoolAccept(NodeContext& node, const Package& t
 }
 
 util::Expected<PackageMempoolAcceptResult, PackageSubmissionError> SubmitPackage(
-    NodeContext& node, const Package& txns, std::optional<CFeeRate> client_maxfeerate)
+    NodeContext& node, const Package& txns, std::optional<CFeeRate> client_maxfeerate, bool wait_callback)
 {
     CHECK_NONFATAL(!txns.empty());
     if (txns.size() > 1 && !IsChildWithParentsTree(txns)) {
@@ -211,7 +211,7 @@ util::Expected<PackageMempoolAcceptResult, PackageSubmissionError> SubmitPackage
 
         std::string err_string;
         const auto err{BroadcastTransaction(node, tx, err_string, /*max_tx_fee=*/0,
-            TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL, /*wait_callback=*/true)};
+            TxBroadcast::MEMPOOL_AND_BROADCAST_TO_ALL, wait_callback)};
         if (err != TransactionError::OK) {
             return util::Unexpected{PackageSubmissionError{err, strprintf(
                 "transaction broadcast failed: %s (%d transactions were broadcast successfully)", err_string, num_broadcast)}};

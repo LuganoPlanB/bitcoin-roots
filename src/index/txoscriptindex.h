@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -88,7 +89,9 @@ public:
      * @return  Matches in block height and transaction position order (empty if none).
      *          util::Unexpected{error} if an index entry or transaction could not be read, or the budget is exceeded.
      */
-    util::Expected<std::vector<ScriptHistoryMatch>, std::string> Find(const uint256& script_hash, int32_t start_height, int32_t end_height, uint64_t& remaining_bytes) const;
+    util::Expected<std::vector<ScriptHistoryMatch>, std::string> Find(
+        const uint256& script_hash, int32_t start_height, int32_t end_height, uint64_t& remaining_bytes,
+        const std::function<void()>& interruption_point = {}, size_t max_matches = 0) const;
 };
 
 /// The global transaction output script index. May be null.

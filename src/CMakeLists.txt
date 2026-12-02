@@ -231,6 +231,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   node/database_args.cpp
   node/electrum.cpp
   node/electrum_history.cpp
+  node/electrum_peers.cpp
   node/eviction.cpp
   node/interface_ui.cpp
   node/interfaces.cpp

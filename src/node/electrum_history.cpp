@@ -18,6 +18,7 @@
 namespace node {
 namespace {
 constexpr size_t MAX_HISTORY_TRANSACTIONS{50'000};
+constexpr size_t MAX_UNSPENT_OUTPUTS{140'000};
 
 struct PositionedEntry {
     ElectrumHistoryEntry entry;
@@ -37,11 +38,14 @@ bool HistoryOrder(const PositionedEntry& a, const PositionedEntry& b)
 }
 
 util::Expected<ScriptHistory, ScriptHistoryError> ReadHistory(
-    const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync)
+    const NodeContext& node, const uint256& script_hash, const std::function<void()>& interruption_point)
 {
     auto history{FindScriptHistory(node, {.script_hashes = {script_hash},
                                          .require_complete = true,
-                                         .wait_for_index_sync = wait_for_index_sync})};
+                                         .wait_for_index_sync = false,
+                                         .max_mempool_vsize = 50'000'000,
+                                         .max_mempool_entries = 100'000,
+                                         .max_transactions = MAX_HISTORY_TRANSACTIONS}, /*interruption_point=*/{}, interruption_point)};
     if (history && !history->pruned_blocks.empty()) {
         return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::UNAVAILABLE, "Script history block data has been pruned."}};
     }
@@ -57,16 +61,13 @@ int32_t Height(const ScriptHistory& history, const CTransaction& tx,
 } // namespace
 
 util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
-    const NodeContext& node, const uint256& script_hash, bool wait_for_index_sync)
+    const NodeContext& node, const uint256& script_hash, const std::function<void()>& interruption_point)
 {
-    auto history{ReadHistory(node, script_hash, wait_for_index_sync)};
+    auto history{ReadHistory(node, script_hash, interruption_point)};
     if (!history) return util::Unexpected{std::move(history).error()};
 
     // The backend reconciles receive and spend matches on the same transaction.
     const size_t size{history->matches.size() + history->extra_spenders.size()};
-    if (size > MAX_HISTORY_TRANSACTIONS) {
-        return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::LIMIT, "Script history exceeds 50000 transactions."}};
-    }
     std::vector<PositionedEntry> ordered;
     ordered.reserve(size);
     const auto position{[&](const CTransaction& tx, const std::optional<ScriptHistoryTransaction::BlockPosition>& block) -> PositionedEntry {
@@ -86,6 +87,7 @@ util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHist
     result.history.reserve(size);
     std::optional<int32_t> latest_height;
     for (auto& [entry, offset, match] : ordered) {
+        if (interruption_point) interruption_point();
         if (!entry.fee) latest_height = entry.height; // Confirmed entries are in ascending height order.
         if (match) {
             for (const auto& output : match->outputs) {
@@ -99,6 +101,9 @@ util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHist
                     result.unconfirmed += value;
                 }
                 if (!output.spent) {
+                    if (result.unspent.size() == MAX_UNSPENT_OUTPUTS) {
+                        return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::LIMIT, "Script history exceeds the unspent output budget."}};
+                    }
                     result.unspent.push_back({entry.tx_hash, output.index, match->block ? entry.height : 0, value});
                 }
             }
@@ -110,9 +115,9 @@ util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHist
 }
 
 util::Expected<ElectrumOutpointStatus, ScriptHistoryError> ReadElectrumOutpointStatus(
-    const NodeContext& node, const COutPoint& outpoint, const uint256& script_hash, bool wait_for_index_sync)
+    const NodeContext& node, const COutPoint& outpoint, const uint256& script_hash, const std::function<void()>& interruption_point)
 {
-    auto history{ReadHistory(node, script_hash, wait_for_index_sync)};
+    auto history{ReadHistory(node, script_hash, interruption_point)};
     if (!history) return util::Unexpected{std::move(history).error()};
 
     // Choose the latest active-chain occurrence if the same txid appears twice.

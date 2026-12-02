@@ -13,12 +13,14 @@
 #include <core_io.h>
 #include <index/txindex.h>
 #include <index/txoscriptindex.h>
+#include <index/txospenderindex.h>
 #include <kernel/chainparams.h>
 #include <kernel/types.h>
 #include <logging.h>
 #include <netbase.h>
 #include <node/context.h>
 #include <node/electrum_history.h>
+#include <node/electrum_peers.h>
 #include <node/transaction.h>
 #include <node/transaction_submission.h>
 #include <policy/fees/estimator_man.h>
@@ -30,6 +32,7 @@
 #include <tinyformat.h>
 #include <txmempool.h>
 #include <univalue.h>
+#include <univalue_escapes.h>
 #include <util/fees.h>
 #include <util/fs.h>
 #include <util/sock.h>
@@ -41,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -50,12 +54,12 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <map>
 #include <optional>
 #include <span>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -103,11 +107,21 @@ namespace {
 
 constexpr size_t MAX_FRAME_SIZE{16 * 1024 * 1024};
 constexpr size_t MAX_BATCH_ITEMS{64};
-constexpr size_t MAX_TEST_SESSIONS{8};
-constexpr size_t MAX_HISTORY_SUBSCRIPTIONS{2'000};
+constexpr size_t MAX_SESSIONS{64};
+constexpr size_t MAX_SESSION_SUBSCRIPTIONS{2'000};
+constexpr size_t MAX_SUBSCRIPTIONS{50'000};
+constexpr size_t MAX_ACTIVE_QUERIES{64};
+constexpr size_t MAX_EXPENSIVE_QUERIES{16};
+constexpr size_t MAX_BUFFER_BYTES{128 * 1024 * 1024};
+constexpr size_t MAX_JSON_PUNCTUATION{65'536};
+constexpr size_t MAX_HISTOGRAM_ENTRIES{100'000};
+constexpr int MAX_CHECKPOINT_HEIGHT{2'097'151};
 constexpr size_t MAX_PONG_PADDING{8'000'000};
 constexpr int MAX_HEADERS{2016};
 constexpr auto POLL_INTERVAL{std::chrono::milliseconds{100}};
+constexpr auto STREAM_TIMEOUT{std::chrono::seconds{10}};
+constexpr auto IDLE_TIMEOUT{std::chrono::minutes{10}};
+constexpr auto QUERY_TIMEOUT{std::chrono::seconds{5}};
 constexpr int SOCKET_OPTION_TRUE{1};
 constexpr std::array<uint32_t, 3> UNSUBSCRIBE_SINCE{1, 4, 2};
 constexpr std::string_view HEADERS_SUBSCRIBE{"blockchain.headers.subscribe"};
@@ -120,9 +134,7 @@ struct ProtocolVersion {
     std::string_view name;
     std::array<uint32_t, 3> components;
 };
-// These versions are exercised on the internal test listener. Advertising a
-// production profile requires implementing and testing all of its methods.
-constexpr std::array TEST_VERSIONS{
+constexpr std::array SUPPORTED_VERSIONS{
     ProtocolVersion{"1.4", {1, 4, 0}},
     ProtocolVersion{"1.4.1", {1, 4, 1}},
     ProtocolVersion{"1.4.2", {1, 4, 2}},
@@ -132,7 +144,7 @@ constexpr std::array TEST_VERSIONS{
 };
 
 enum class Method {
-    VERSION, FEATURES, EMPTY_STRING, PING, HISTORY, MEMPOOL, BALANCE, UNSPENT,
+    VERSION, FEATURES, PEERS, ADD_PEER, EMPTY_STRING, PING, HISTORY, MEMPOOL, BALANCE, UNSPENT,
     HEADER, HEADERS, TRANSACTION, TX_MERKLE, TX_POSITION, BROADCAST, BROADCAST_PACKAGE,
     ESTIMATE_FEE, RELAY_FEE, MEMPOOL_INFO, FEE_HISTOGRAM,
     SUBSCRIBE_HEADERS, SUBSCRIBE_SCRIPT, UNSUBSCRIBE_SCRIPT,
@@ -149,6 +161,8 @@ struct MethodEntry {
 constexpr std::array METHODS{
     MethodEntry{"server.version", Method::VERSION},
     MethodEntry{"server.features", Method::FEATURES},
+    MethodEntry{"server.peers.subscribe", Method::PEERS},
+    MethodEntry{"server.add_peer", Method::ADD_PEER, true},
     MethodEntry{"server.banner", Method::EMPTY_STRING},
     MethodEntry{"server.donation_address", Method::EMPTY_STRING},
     MethodEntry{"server.ping", Method::PING, true},
@@ -212,6 +226,172 @@ UniValue ErrorReply(int code, const char* message, const UniValue& id = NullUniV
     return JSONRPCReplyObj(NullUniValue, JSONRPCError(code, message), id, version);
 }
 
+using Clock = std::chrono::steady_clock;
+
+/** Counts resources owned across the independent client session threads. */
+class Budget
+{
+public:
+    explicit Budget(size_t limit) : m_limit{limit} {}
+    bool Take(size_t amount)
+    {
+        auto used{m_used.load(std::memory_order_relaxed)};
+        do {
+            if (amount > m_limit - used) return false;
+        } while (!m_used.compare_exchange_weak(used, used + amount, std::memory_order_relaxed));
+        return true;
+    }
+
+    void Release(size_t amount) { m_used.fetch_sub(amount, std::memory_order_relaxed); }
+
+private:
+    const size_t m_limit;
+    std::atomic<size_t> m_used{0};
+};
+
+struct Limits {
+    Budget inbound{MAX_BUFFER_BYTES};
+    Budget outbound{MAX_BUFFER_BYTES};
+    Budget subscriptions{MAX_SUBSCRIPTIONS};
+    Budget queries{MAX_ACTIVE_QUERIES};
+    Budget expensive_queries{MAX_EXPENSIVE_QUERIES};
+};
+
+class Lease
+{
+public:
+    explicit Lease(Budget& budget) : m_budget{budget.Take(1) ? &budget : nullptr} {}
+    ~Lease() { if (m_budget) m_budget->Release(1); }
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    explicit operator bool() const { return m_budget; }
+
+private:
+    Budget* const m_budget;
+};
+
+struct EndSession {};
+struct TestSubscriptionCancelled : EndSession {};
+
+class FrameBuffer
+{
+public:
+    explicit FrameBuffer(Budget& budget) : m_budget{budget} {}
+    ~FrameBuffer() { Clear(); }
+    FrameBuffer(const FrameBuffer&) = delete;
+    FrameBuffer& operator=(const FrameBuffer&) = delete;
+    const std::string& Data() const { return m_data; }
+
+    void Clear()
+    {
+        std::string{}.swap(m_data);
+        if (m_reserved) m_budget.Release(std::exchange(m_reserved, 0));
+    }
+
+    void Append(std::string_view bytes)
+    {
+        if (bytes.size() > MAX_FRAME_SIZE - m_data.size()) throw EndSession{};
+        const auto size{m_data.size() + bytes.size()};
+        if (size > m_data.capacity()) {
+            const auto reserved{std::bit_ceil(size)};
+            if (!m_budget.Take(reserved)) throw EndSession{};
+            try {
+                m_data.reserve(reserved);
+            } catch (...) {
+                m_budget.Release(reserved);
+                throw;
+            }
+            m_budget.Release(std::exchange(m_reserved, reserved));
+        }
+        m_data.append(bytes);
+    }
+
+    // Write each batch item straight into the bounded output, without holding
+    // every result tree or serializing an arbitrarily large temporary string.
+    void AppendJSON(const UniValue& value)
+    {
+        switch (value.getType()) {
+        case UniValue::VNULL: Append("null"); return;
+        case UniValue::VBOOL: Append(value.isTrue() ? "true" : "false"); return;
+        case UniValue::VNUM: Append(value.getValStr()); return;
+        case UniValue::VSTR: Quote(value.getValStr()); return;
+        case UniValue::VARR:
+        case UniValue::VOBJ:
+            Append(value.isArray() ? "[" : "{");
+            for (size_t i{0}; i < value.size(); ++i) {
+                if (i) Append(",");
+                if (value.isObject()) {
+                    Quote(value.getKeys()[i]);
+                    Append(":");
+                }
+                AppendJSON(value.getValues()[i]);
+            }
+            Append(value.isArray() ? "]" : "}");
+        }
+    }
+
+private:
+    void Quote(std::string_view value)
+    {
+        Append("\"");
+        size_t first{0};
+        for (size_t i{0}; i < value.size(); ++i) {
+            if (const char* escape{escapes[static_cast<unsigned char>(value[i])]}) {
+                Append(value.substr(first, i - first));
+                Append(escape);
+                first = i + 1;
+            }
+        }
+        Append(value.substr(first));
+        Append("\"");
+    }
+
+    Budget& m_budget;
+    std::string m_data;
+    size_t m_reserved{0};
+};
+
+/** Bound parser allocations before handing a complete frame to UniValue. */
+bool BoundedJSON(std::string_view frame)
+{
+    bool in_string{false};
+    size_t tokens{0};
+    for (size_t i{0}; i < frame.size(); ++i) {
+        switch (frame[i]) {
+        case '"': in_string = !in_string; break;
+        case '\\': if (in_string && i + 1 < frame.size()) ++i; break;
+        case '{': case '[': case ',': case ':':
+            if (!in_string && ++tokens > MAX_JSON_PUNCTUATION) return false;
+        }
+    }
+    return true;
+}
+
+class Query
+{
+public:
+    Query(const Sock& sock, const std::atomic<bool>& interrupted)
+        : m_sock{sock}, m_interrupted{interrupted} {}
+
+    void Check()
+    {
+        if (m_interrupted) throw EndSession{};
+        const auto now{Clock::now()};
+        if (now >= m_deadline) throw JSONRPCError(1, "Electrum query exceeded its time budget");
+        if (now < m_next_probe) return;
+        m_next_probe = now + std::chrono::milliseconds{10};
+        char byte;
+        const auto n{m_sock.Recv(&byte, 1, MSG_PEEK)};
+        if (n == 0 || (n < 0 && IOErrorIsPermanent(WSAGetLastError()))) throw EndSession{};
+    }
+
+private:
+    const Sock& m_sock;
+    const std::atomic<bool>& m_interrupted;
+    const Clock::time_point m_deadline{Clock::now() + QUERY_TIMEOUT};
+    Clock::time_point m_next_probe{};
+};
+
 uint256 HashScriptPubKey(const UniValue& argument)
 {
     if (!argument.isStr() || (!argument.get_str().empty() && !IsHex(argument.get_str()))) {
@@ -240,9 +420,9 @@ UniValue HistoryError(const ScriptHistoryError& error, bool scriptpubkey)
     return JSONRPCError(error.kind == ScriptHistoryErrorKind::LIMIT ? limit_code : 2, error.message);
 }
 
-UniValue ScriptResult(Method method, const UniValue& params, const NodeContext& node, bool scriptpubkey)
+UniValue ScriptResult(Method method, const uint256& script_hash, const NodeContext& node, bool scriptpubkey, const std::function<void()>& check)
 {
-    const auto history{ReadElectrumScriptHistory(node, ReadScript(params, scriptpubkey).first)};
+    const auto history{ReadElectrumScriptHistory(node, script_hash, check)};
     if (!history) throw HistoryError(history.error(), scriptpubkey);
 
     if (method == Method::BALANCE) {
@@ -255,6 +435,7 @@ UniValue ScriptResult(Method method, const UniValue& params, const NodeContext& 
     UniValue rows{UniValue::VARR};
     if (method == Method::UNSPENT) {
         for (const auto& utxo : history->unspent) {
+            check();
             UniValue row{UniValue::VOBJ};
             row.pushKV("tx_hash", utxo.tx_hash);
             row.pushKV("tx_pos", utxo.tx_pos);
@@ -264,6 +445,7 @@ UniValue ScriptResult(Method method, const UniValue& params, const NodeContext& 
         }
     } else {
         for (const auto& entry : history->history) {
+            check();
             if (method == Method::MEMPOOL && !entry.fee) continue;
             UniValue row{UniValue::VOBJ};
             row.pushKV("tx_hash", entry.tx_hash);
@@ -355,11 +537,13 @@ UniValue HashArray(const std::vector<uint256>& hashes)
     return result;
 }
 
-void AddHeaderProof(UniValue& result, int height, const CBlockIndex& checkpoint)
+void AddHeaderProof(UniValue& result, int height, const CBlockIndex& checkpoint, Query& query)
 {
+    if (checkpoint.nHeight > MAX_CHECKPOINT_HEIGHT) throw JSONRPCError(1, "Header checkpoint exceeds the proof work budget");
     std::vector<uint256> leaves(static_cast<size_t>(checkpoint.nHeight) + 1);
     const CBlockIndex* index{&checkpoint};
     for (auto it{leaves.rbegin()}; it != leaves.rend(); ++it, index = index->pprev) {
+        if ((index->nHeight & 1023) == 0) query.Check();
         *it = index->GetBlockHash();
     }
     uint256 root;
@@ -367,7 +551,7 @@ void AddHeaderProof(UniValue& result, int height, const CBlockIndex& checkpoint)
     result.pushKV("root", root.GetHex());
 }
 
-UniValue HeadersResult(const ChainstateManager& chainman, const UniValue& params, bool single, bool array_response)
+UniValue HeadersResult(const ChainstateManager& chainman, const UniValue& params, bool single, bool array_response, Query& query)
 {
     const auto args{single ? ReadArgs(params, {"height", "cp_height"}, 1)
                            : ReadArgs(params, {"start_height", "count", "cp_height"}, 2)};
@@ -402,7 +586,7 @@ UniValue HeadersResult(const ChainstateManager& chainman, const UniValue& params
         if (!checkpoint) return UniValue{header};
         UniValue result{UniValue::VOBJ};
         result.pushKV("header", header);
-        AddHeaderProof(result, headers.front()->nHeight, *checkpoint);
+        AddHeaderProof(result, headers.front()->nHeight, *checkpoint, query);
         return result;
     }
 
@@ -420,7 +604,7 @@ UniValue HeadersResult(const ChainstateManager& chainman, const UniValue& params
         for (const auto* index : headers) hex += HexStr(DataStream{} << index->GetBlockHeader());
         result.pushKV("hex", std::move(hex));
     }
-    if (checkpoint && !headers.empty()) AddHeaderProof(result, headers.back()->nHeight, *checkpoint);
+    if (checkpoint && !headers.empty()) AddHeaderProof(result, headers.back()->nHeight, *checkpoint, query);
     return result;
 }
 
@@ -444,7 +628,15 @@ UniValue TransactionResult(const NodeContext& node, const UniValue& params)
     }
 
     if (!g_txindex) throw JSONRPCError(2, "Transaction not in mempool; historical queries require -txindex");
-    if (!g_txindex->BlockUntilSyncedToCurrentChain()) throw JSONRPCError(2, "Transaction index is syncing");
+    const auto summary{g_txindex->GetSummary()};
+    {
+        LOCK(cs_main);
+        const auto* tip{chainman.ActiveChain().Tip()};
+        const auto* indexed_tip{chainman.m_blockman.LookupBlockIndex(summary.best_block_hash)};
+        if (!summary.synced || !tip || !indexed_tip || indexed_tip->GetAncestor(tip->nHeight) != tip) {
+            throw JSONRPCError(2, "Transaction index is syncing");
+        }
+    }
     const auto indexed{g_txindex->FindTx(txid)};
     if (!indexed) throw JSONRPCError(2, "Transaction is unavailable");
 
@@ -475,10 +667,11 @@ CBlock ReadActiveBlock(const ChainstateManager& chainman, int64_t height)
         const auto& chain{chainman.ActiveChain()};
         if (height > chain.Height()) throw JSONRPCError(2, "Block is unavailable at the requested height");
         index = chain[static_cast<int>(height)];
-        if (!(index->nStatus & BLOCK_HAVE_DATA)) throw JSONRPCError(2, "Block data is unavailable");
+        if (chainman.m_blockman.IsBlockPruned(*index)) throw JSONRPCError(2, "Block data is unavailable because it has been pruned");
+        if (!(index->nStatus & BLOCK_HAVE_DATA)) throw JSONRPCError(2, "Block data is unavailable at the requested height");
     }
     CBlock block;
-    if (!chainman.m_blockman.ReadBlock(block, *index)) throw JSONRPCError(2, "Block data is unavailable");
+    if (!chainman.m_blockman.ReadBlock(block, *index)) throw JSONRPCError(2, "Block data is unavailable from local storage");
     // An on-disk read can race with a reorg. Verify the selected height again
     // before serving transaction data from it.
     if (!WITH_LOCK(cs_main, return chainman.ActiveChain().Contains(*index))) {
@@ -546,7 +739,7 @@ UniValue BroadcastResult(NodeContext& node, const UniValue& params)
     if (!method) throw JSONRPCError(2, method.error());
     const auto max_tx_fee{DEFAULT_MAX_RAW_TX_FEE_RATE.GetFee(GetVirtualTransactionSize(*tx))};
     std::string error;
-    const auto status{BroadcastTransaction(node, tx, error, max_tx_fee, *method, /*wait_callback=*/true)};
+    const auto status{BroadcastTransaction(node, tx, error, max_tx_fee, *method, /*wait_callback=*/false)};
     if (status != TransactionError::OK) {
         throw JSONRPCError(2, error.empty() ? common::TransactionErrorString(status).original : error);
     }
@@ -566,7 +759,7 @@ UniValue BroadcastPackageResult(NodeContext& node, const UniValue& params)
     for (const auto& raw_tx : raw_txs.getValues()) txs.push_back(DecodeBroadcastTransaction(raw_tx));
 
     RequireMempool(node);
-    const auto submitted{SubmitPackage(node, txs, DEFAULT_MAX_RAW_TX_FEE_RATE)};
+    const auto submitted{SubmitPackage(node, txs, DEFAULT_MAX_RAW_TX_FEE_RATE, /*wait_callback=*/false)};
     if (!submitted) {
         const auto& error{submitted.error()};
         throw JSONRPCError(2, error.message.empty() ? common::TransactionErrorString(error.code).original : error.message);
@@ -665,14 +858,25 @@ UniValue MempoolFeeInfo(const CTxMemPool& pool)
     return result;
 }
 
-UniValue FeeHistogram(const CTxMemPool& pool)
+UniValue FeeHistogram(const CTxMemPool& pool, Query& query)
 {
     // Bucket base fees by tenths of a satoshi per BIP141 virtual byte.
     // Round down so each bucket's label is its inclusive lower bound.
     std::map<CAmount, uint64_t, std::greater<>> buckets;
-    for (const auto& entry : pool.infoAll()) {
-        const auto vsize{GetVirtualTransactionSize(*entry.tx)};
-        buckets[entry.fee * 10 / vsize] += vsize;
+    std::vector<std::pair<CAmount, int32_t>> fees;
+    {
+        LOCK(pool.cs);
+        if (pool.mapTx.size() > MAX_HISTOGRAM_ENTRIES) throw JSONRPCError(1, "Mempool snapshot is too large for a fee histogram");
+        fees.reserve(pool.mapTx.size());
+        for (const auto& entry : pool.mapTx) {
+            query.Check();
+            fees.emplace_back(entry.GetFee(), entry.GetTxWeight());
+        }
+    }
+    for (const auto& [fee, weight] : fees) {
+        query.Check();
+        const auto vsize{GetVirtualTransactionSize(weight, /*nSigOpCost=*/0, /*bytes_per_sigop=*/0)};
+        buckets[fee * 10 / vsize] += vsize;
     }
 
     constexpr uint64_t MIN_BIN_VSIZE{100'000};
@@ -753,14 +957,14 @@ struct HistorySubscriptionStatus {
 };
 
 util::Expected<HistorySubscriptionStatus, ScriptHistoryError> ReadSubscriptionStatus(
-    const NodeContext& node, const HistorySubscriptionKey& key, const uint256& script_hash, bool wait_for_index_sync)
+    const NodeContext& node, const HistorySubscriptionKey& key, const uint256& script_hash, const std::function<void()>& check)
 {
     if (const auto* outpoint{std::get_if<COutPoint>(&key)}) {
-        auto status{ReadElectrumOutpointStatus(node, *outpoint, script_hash, wait_for_index_sync)};
+        auto status{ReadElectrumOutpointStatus(node, *outpoint, script_hash, check)};
         if (!status) return util::Unexpected{std::move(status).error()};
         return HistorySubscriptionStatus{OutpointStatusValue(*status), status->latest_block};
     }
-    auto history{ReadElectrumScriptHistory(node, script_hash, wait_for_index_sync)};
+    auto history{ReadElectrumScriptHistory(node, script_hash, check)};
     if (!history) return util::Unexpected{std::move(history).error()};
     return HistorySubscriptionStatus{ScriptStatus(ElectrumHistoryStatus(history->history)), history->latest_block};
 }
@@ -793,6 +997,7 @@ class HistoryFence
 public:
     bool Ready(ValidationSignals& signals, const ScriptHistoryView& view)
     {
+        LOCK(m_mutex);
         if (m_pending && m_pending->done->load()) {
             m_ready = m_pending->view;
             m_pending.reset();
@@ -810,8 +1015,9 @@ private:
         ScriptHistoryView view;
         std::shared_ptr<std::atomic<bool>> done;
     };
-    std::optional<Pending> m_pending;
-    std::optional<ScriptHistoryView> m_ready;
+    Mutex m_mutex;
+    std::optional<Pending> m_pending GUARDED_BY(m_mutex);
+    std::optional<ScriptHistoryView> m_ready GUARDED_BY(m_mutex);
 };
 
 // Explicit opt-in under the regtest test listener. Files are observed by
@@ -820,18 +1026,23 @@ private:
 class TestBarriers
 {
 public:
-    TestBarriers(const ArgsManager& args, std::shared_ptr<const std::atomic<bool>> interrupted)
-        : m_directory{args.GetBoolArg("-electrumtestbarriers", false) ? args.GetDataDirNet() : fs::path{}},
+    TestBarriers(const ArgsManager& args, std::shared_ptr<const std::atomic<bool>> interrupted, bool enabled)
+        : m_directory{enabled ? args.GetDataDirNet() : fs::path{}},
           m_interrupted{std::move(interrupted)} {}
 
     ~TestBarriers() { ReleaseValidation(); }
 
-    void AfterInitialStatus() const
+    void AfterInitialStatus(const std::function<void()>& check) const
     {
         if (!Held("electrum-hold-subscribe")) return;
         LogInfo("Electrum test subscription snapshot captured");
         const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{20}};
         while (!*m_interrupted && std::chrono::steady_clock::now() < deadline && Held("electrum-hold-subscribe")) {
+            try {
+                check();
+            } catch (const EndSession&) {
+                throw TestSubscriptionCancelled{};
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
         }
     }
@@ -881,19 +1092,24 @@ private:
 class Session
 {
 public:
-    Session(NodeContext& node, const TestBarriers& test_barriers) : m_node{node}, m_test_barriers{test_barriers} {}
-    /** A null return means no response, including notification-only batches. */
-    UniValue Process(std::string_view frame, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision);
+    Session(NodeContext& node, const TestBarriers& test_barriers, HistoryFence& fence, Limits& limits, ElectrumPeers& peers, bool test_mode)
+        : m_node{node}, m_test_barriers{test_barriers}, m_fence{fence}, m_limits{limits}, m_peers{peers}, m_test_mode{test_mode} {}
+    ~Session() { m_limits.subscriptions.Release(m_history.size() + m_header.has_value()); }
+    /** A notification-only frame leaves the output empty. */
+    void Process(std::string_view frame, uint64_t chain_revision, uint64_t script_revision, Query& query, FrameBuffer& output);
     bool Closing() const { return m_closing; }
+    bool HeaderDirty(uint64_t revision) const { return m_header && m_header->revision != revision; }
     UniValue RefreshHeader(const CBlockIndex* tip, uint64_t revision);
     bool HistoryDirty(uint64_t revision) const;
     /** Evaluate at most one history subscription per turn. A transient failure leaves it dirty. */
-    bool RefreshHistory(const ScriptHistoryView& view, uint64_t revision, UniValue& notification);
+    bool RefreshHistory(const ScriptHistoryView& view, uint64_t revision, UniValue& notification, const std::function<void()>& check);
 
 private:
-    UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision, size_t& padding_budget);
+    UniValue Request(const UniValue& request, bool first_message, uint64_t chain_revision, uint64_t script_revision, size_t& padding_budget, Query& query);
     UniValue Negotiate(const UniValue& params, bool first_message);
-    UniValue SubscribeHistory(const HistorySubscriptionKey& key, const uint256& script_hash, std::string spelling, JSONRPCVersion version, uint64_t revision);
+    void AwaitHistory(const std::function<void()>& check);
+    UniValue SubscribeHistory(const HistorySubscriptionKey& key, const uint256& script_hash, std::string spelling, JSONRPCVersion version, uint64_t revision, const std::function<void()>& check);
+    bool UnsubscribeHistory(const HistorySubscriptionKey& key);
 
     struct HeaderSubscription {
         const CBlockIndex* tip;
@@ -910,6 +1126,10 @@ private:
 
     NodeContext& m_node;
     const TestBarriers& m_test_barriers;
+    HistoryFence& m_fence;
+    Limits& m_limits;
+    ElectrumPeers& m_peers;
+    const bool m_test_mode;
     std::optional<HeaderSubscription> m_header;
     std::map<HistorySubscriptionKey, HistorySubscription> m_history;
     HistorySubscriptionKey m_last_history;
@@ -937,23 +1157,57 @@ bool Session::HistoryDirty(uint64_t revision) const
     return !m_history.empty() && m_settled_history_revision != revision;
 }
 
-UniValue Session::SubscribeHistory(const HistorySubscriptionKey& key, const uint256& script_hash, std::string spelling, JSONRPCVersion version, uint64_t revision)
+void Session::AwaitHistory(const std::function<void()>& check)
 {
-    if (m_history.size() == MAX_HISTORY_SUBSCRIPTIONS && !m_history.contains(key)) {
+    if (!m_test_mode && m_node.chainman->IsInitialBlockDownload()) {
+        throw JSONRPCError(2, "Script history is unavailable during initial block download");
+    }
+    // Missing or initially syncing indexes are reported by the backend. A
+    // running index may need to consume callbacks for the sampled chain view.
+    if (!g_txoscriptindex || !g_txospenderindex ||
+        !g_txoscriptindex->GetSummary().synced || !g_txospenderindex->GetSummary().synced) return;
+    if (!m_test_mode && !m_node.mempool->GetLoadTried()) {
+        throw JSONRPCError(2, "Script history is unavailable while the mempool loads");
+    }
+    const auto deadline{Clock::now() + std::chrono::seconds{2}};
+    while (!m_fence.Ready(*m_node.validation_signals, ActiveHistoryView(*m_node.chainman))) {
+        check();
+        if (Clock::now() >= deadline) throw JSONRPCError(2, "Script history indexes are syncing");
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+}
+
+UniValue Session::SubscribeHistory(const HistorySubscriptionKey& key, const uint256& script_hash, std::string spelling, JSONRPCVersion version, uint64_t revision, const std::function<void()>& check)
+{
+    const bool new_subscription{!m_history.contains(key)};
+    if (new_subscription && m_history.size() + m_header.has_value() >= MAX_SESSION_SUBSCRIPTIONS) {
         throw JSONRPCError(1, "Too many history subscriptions");
     }
-    auto status{ReadSubscriptionStatus(m_node, key, script_hash, /*wait_for_index_sync=*/true)};
+    AwaitHistory(check);
+    auto status{ReadSubscriptionStatus(m_node, key, script_hash, check)};
     if (!status) throw HistoryError(status.error(), m_protocol_1_7 && std::holds_alternative<uint256>(key));
     auto result{status->value};
-    m_test_barriers.AfterInitialStatus();
+    m_test_barriers.AfterInitialStatus(check);
     // The revision was sampled before the history read. Any overlapping
-    // event leaves the subscription eligible for another read. Session and
-    // socket processing share a thread, so the reply is queued first.
-    m_history.insert_or_assign(key, HistorySubscription{script_hash, std::move(spelling), std::move(*status), version, revision});
+    // event leaves the subscription eligible for another read, after the reply.
+    if (new_subscription && !m_limits.subscriptions.Take(1)) throw JSONRPCError(1, "Electrum subscription budget exhausted");
+    try {
+        m_history.insert_or_assign(key, HistorySubscription{script_hash, std::move(spelling), std::move(*status), version, revision});
+    } catch (...) {
+        if (new_subscription) m_limits.subscriptions.Release(1);
+        throw;
+    }
     return result;
 }
 
-bool Session::RefreshHistory(const ScriptHistoryView& view, uint64_t revision, UniValue& notification)
+bool Session::UnsubscribeHistory(const HistorySubscriptionKey& key)
+{
+    if (!m_history.erase(key)) return false;
+    m_limits.subscriptions.Release(1);
+    return true;
+}
+
+bool Session::RefreshHistory(const ScriptHistoryView& view, uint64_t revision, UniValue& notification, const std::function<void()>& check)
 try
 {
     auto next{m_history.upper_bound(m_last_history)};
@@ -963,14 +1217,13 @@ try
         if (subscription.revision == revision) continue;
 
         m_last_history = key;
-        auto status{ReadSubscriptionStatus(m_node, key, subscription.script_hash, /*wait_for_index_sync=*/false)};
+        auto status{ReadSubscriptionStatus(m_node, key, subscription.script_hash, check)};
         if (view.Check(*m_node.chainman)) return false;
         if (!status) {
             if (status.error().kind != ScriptHistoryErrorKind::RETRY) {
                 // There is no notification error payload. A
                 // connection close lets the client resubscribe or see the
                 // error on its next request without inventing a status.
-                LogDebug(BCLog::NET, "Electrum subscription failed: %s", status.error().message);
                 m_closing = true;
             }
             return false;
@@ -997,8 +1250,8 @@ try
     }
     m_settled_history_revision = revision;
     return false;
-} catch (const std::exception& err) {
-    LogError("Electrum subscription failed: %s", err.what());
+} catch (const std::exception&) {
+    LogError("Electrum subscription processing failed");
     m_closing = true;
     return false;
 }
@@ -1009,15 +1262,13 @@ const std::string& ServerSoftware()
     return software;
 }
 
-UniValue ServerFeatures(const std::string& genesis_hash, bool protocol_1_7)
+UniValue BaseFeatures(const std::string& genesis_hash)
 {
     UniValue result{UniValue::VOBJ};
-    result.pushKV("hosts", UniValue{UniValue::VOBJ});
     result.pushKV("genesis_hash", genesis_hash);
     result.pushKV("server_version", ServerSoftware());
-    result.pushKV("protocol_min", std::string{TEST_VERSIONS.front().name});
-    result.pushKV("protocol_max", std::string{TEST_VERSIONS.back().name});
-    if (!protocol_1_7) result.pushKV("hash_function", "sha256");
+    result.pushKV("protocol_min", std::string{SUPPORTED_VERSIONS.front().name});
+    result.pushKV("protocol_max", std::string{SUPPORTED_VERSIONS.back().name});
     return result;
 }
 
@@ -1044,7 +1295,7 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
         throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid protocol version or range");
     }
 
-    for (auto it{TEST_VERSIONS.rbegin()}; it != TEST_VERSIONS.rend(); ++it) {
+    for (auto it{SUPPORTED_VERSIONS.rbegin()}; it != SUPPORTED_VERSIONS.rend(); ++it) {
         Version version(it->components.begin(), it->components.end());
         if (version.back() == 0) version.pop_back();
         if (version < *min || version > *max) continue;
@@ -1070,7 +1321,21 @@ UniValue Session::Negotiate(const UniValue& params, bool first_message)
     throw JSONRPCError(RPC_INVALID_PARAMS, "No common Electrum protocol version");
 }
 
-UniValue Session::Request(const UniValue& request, bool first_message, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision, size_t& padding_budget)
+bool Expensive(Method method)
+{
+    switch (method) {
+    case Method::HISTORY: case Method::MEMPOOL: case Method::BALANCE: case Method::UNSPENT:
+    case Method::HEADER: case Method::HEADERS: case Method::TRANSACTION:
+    case Method::TX_MERKLE: case Method::TX_POSITION: case Method::BROADCAST:
+    case Method::BROADCAST_PACKAGE: case Method::TEST_MEMPOOL_ACCEPT: case Method::FEE_HISTOGRAM:
+    case Method::SUBSCRIBE_SCRIPT: case Method::SUBSCRIBE_OUTPOINT: case Method::OUTPOINT_STATUS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+UniValue Session::Request(const UniValue& request, bool first_message, uint64_t chain_revision, uint64_t script_revision, size_t& padding_budget, Query& query)
 {
     if (!request.isObject()) return ErrorReply(RPC_INVALID_REQUEST, "Request must be an object");
 
@@ -1110,13 +1375,27 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         if (handler->handler != Method::VERSION && !handler->takes_args && !params.empty()) {
             throw JSONRPCError(RPC_INVALID_PARAMS, "Method takes no arguments");
         }
+        Lease request_slot{m_limits.queries};
+        if (!request_slot) throw JSONRPCError(1, "Electrum request budget exhausted");
+        std::optional<Lease> work_slot;
+        if (Expensive(handler->handler) && !(work_slot.emplace(m_limits.expensive_queries))) {
+            throw JSONRPCError(1, "Electrum query workers are busy");
+        }
+        const std::function<void()> check{[&query] { query.Check(); }};
+        query.Check();
 
         switch (handler->handler) {
         case Method::VERSION:
             if (!notification) result = Negotiate(params, first_message);
             break;
         case Method::FEATURES:
-            result = ServerFeatures(genesis_hash, m_protocol_1_7);
+            result = m_peers.Features(m_protocol_1_7);
+            break;
+        case Method::PEERS:
+            result = m_peers.List();
+            break;
+        case Method::ADD_PEER:
+            if (!notification) result = UniValue{m_peers.Add(*ReadArgs(params, {"features"}, 1)[0])};
             break;
         case Method::EMPTY_STRING:
             result = UniValue{""};
@@ -1132,11 +1411,15 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         case Method::MEMPOOL:
         case Method::BALANCE:
         case Method::UNSPENT:
-            if (!notification) result = ScriptResult(handler->handler, params, m_node, m_protocol_1_7);
+            if (!notification) {
+                const auto script_hash{ReadScript(params, m_protocol_1_7).first};
+                AwaitHistory(check);
+                result = ScriptResult(handler->handler, script_hash, m_node, m_protocol_1_7, check);
+            }
             break;
         case Method::HEADER:
         case Method::HEADERS:
-            if (!notification) result = HeadersResult(*m_node.chainman, params, handler->handler == Method::HEADER, m_protocol_1_6);
+            if (!notification) result = HeadersResult(*m_node.chainman, params, handler->handler == Method::HEADER, m_protocol_1_6, query);
             break;
         case Method::TRANSACTION:
             if (!notification) result = TransactionResult(m_node, params);
@@ -1166,7 +1449,7 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
             if (!notification) result = MempoolFeeInfo(RequireMempool(m_node));
             break;
         case Method::FEE_HISTOGRAM:
-            if (!notification) result = FeeHistogram(RequireMempool(m_node));
+            if (!notification) result = FeeHistogram(RequireMempool(m_node), query);
             break;
         case Method::MEMPOOL_RECENT:
             if (!notification) result = RecentMempool(RequireMempool(m_node));
@@ -1176,17 +1459,20 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
                 const auto* tip{ActiveHistoryView(*m_node.chainman).block};
                 if (!tip) throw JSONRPCError(2, "Block header is unavailable");
                 result = HeaderStatus(*tip);
+                if (!m_header && (m_history.size() >= MAX_SESSION_SUBSCRIPTIONS || !m_limits.subscriptions.Take(1))) {
+                    throw JSONRPCError(1, "Electrum subscription budget exhausted");
+                }
                 m_header = HeaderSubscription{tip, version, chain_revision};
             }
             break;
         case Method::SUBSCRIBE_SCRIPT:
             if (!notification) {
                 auto [hash, spelling]{ReadScript(params, m_protocol_1_7)};
-                result = SubscribeHistory(hash, hash, std::move(spelling), version, script_revision);
+                result = SubscribeHistory(hash, hash, std::move(spelling), version, script_revision, check);
             }
             break;
         case Method::UNSUBSCRIBE_SCRIPT:
-            if (!notification) result = UniValue{m_history.erase(ReadScript(params, m_protocol_1_7).first) != 0};
+            if (!notification) result = UniValue{UnsubscribeHistory(ReadScript(params, m_protocol_1_7).first)};
             break;
         case Method::OUTPOINT_STATUS:
         case Method::SUBSCRIBE_OUTPOINT:
@@ -1195,9 +1481,10 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
                 const auto outpoint{ReadOutpoint(args)};
                 const auto script_hash{HashScriptPubKey(*args[2])};
                 if (handler->handler == Method::SUBSCRIBE_OUTPOINT) {
-                    result = SubscribeHistory(outpoint, script_hash, {}, version, script_revision);
+                    result = SubscribeHistory(outpoint, script_hash, {}, version, script_revision, check);
                 } else {
-                    const auto status{ReadElectrumOutpointStatus(m_node, outpoint, script_hash)};
+                    AwaitHistory(check);
+                    const auto status{ReadElectrumOutpointStatus(m_node, outpoint, script_hash, check)};
                     if (!status) throw HistoryError(status.error(), /*scriptpubkey=*/false);
                     result = OutpointStatusValue(*status);
                 }
@@ -1206,104 +1493,184 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         case Method::UNSUBSCRIBE_OUTPOINT:
             if (!notification) {
                 const auto outpoint{ReadOutpoint(ReadArgs(params, {"tx_hash", "txout_idx"}, 2))};
-                result = UniValue{m_history.erase(outpoint) != 0};
+                result = UniValue{UnsubscribeHistory(outpoint)};
             }
             break;
         }
+    } catch (const TestSubscriptionCancelled&) {
+        LogInfo("Electrum test subscription cancelled");
+        throw;
     } catch (UniValue& err) {
         error = std::move(err);
-    } catch (const std::exception& err) {
-        LogError("Electrum request failed: %s", err.what());
+    } catch (const std::exception&) {
+        LogError("Electrum request processing failed");
         error = JSONRPCError(2, "Requested data is unavailable");
     }
     if (notification) return NullUniValue;
     return JSONRPCReplyObj(std::move(result), std::move(error), id, version);
 }
 
-UniValue Session::Process(std::string_view frame, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision)
+void Session::Process(std::string_view frame, uint64_t chain_revision, uint64_t script_revision, Query& query, FrameBuffer& output)
 {
     const bool first_message{std::exchange(m_first_message, false)};
     UniValue input;
-    if (!input.read(frame)) return ErrorReply(RPC_PARSE_ERROR, "Parse error");
+    if (!BoundedJSON(frame)) {
+        output.AppendJSON(ErrorReply(1, "JSON request exceeds the parser work budget"));
+        return;
+    }
+    if (!input.read(frame)) {
+        output.AppendJSON(ErrorReply(RPC_PARSE_ERROR, "Parse error"));
+        return;
+    }
     size_t padding_budget{MAX_PONG_PADDING};
-    if (!input.isArray()) return Request(input, first_message, genesis_hash, chain_revision, script_revision, padding_budget);
-    if (input.empty()) return ErrorReply(RPC_INVALID_REQUEST, "Empty batch");
-    if (input.size() > MAX_BATCH_ITEMS) return ErrorReply(1, "Too many batch items");
+    if (!input.isArray()) {
+        const auto reply{Request(input, first_message, chain_revision, script_revision, padding_budget, query)};
+        if (!reply.isNull()) output.AppendJSON(reply);
+        return;
+    }
+    if (input.empty() || input.size() > MAX_BATCH_ITEMS) {
+        output.AppendJSON(input.empty() ? ErrorReply(RPC_INVALID_REQUEST, "Empty batch") : ErrorReply(1, "Too many batch items"));
+        return;
+    }
 
-    UniValue responses{UniValue::VARR};
+    bool started{false};
     for (const auto& entry : input.getValues()) {
-        auto reply{Request(entry, /*first_message=*/false, genesis_hash, chain_revision, script_revision, padding_budget)};
-        if (!reply.isNull()) responses.push_back(std::move(reply));
+        auto reply{Request(entry, /*first_message=*/false, chain_revision, script_revision, padding_budget, query)};
+        if (!reply.isNull()) {
+            output.Append(std::exchange(started, true) ? "," : "[");
+            output.AppendJSON(reply);
+        }
         if (Closing()) break;
     }
-    return responses.empty() ? NullUniValue : std::move(responses);
+    if (started) output.Append("]");
 }
 
-struct Client {
-    Client(NodeContext& node, const TestBarriers& test_barriers) : session{node, test_barriers} {}
+class Client
+{
+public:
+    Client(const Sock& sock, NodeContext& node, const TestBarriers& test_barriers, HistoryFence& fence,
+           Limits& limits, ElectrumPeers& peers, const std::atomic<bool>& interrupted, bool test_mode)
+        : m_sock{sock}, m_node{node}, m_fence{fence}, m_limits{limits}, m_interrupted{interrupted},
+          m_session{node, test_barriers, fence, limits, peers, test_mode}, m_frame{limits.inbound}, m_output{limits.outbound} {}
 
-    bool Queue(const UniValue& message)
+    template <class Events>
+    void Run(const Events& revisions)
     {
-        if (message.isNull()) return true;
-        const auto serialized{message.write()};
-        if (serialized.size() >= MAX_FRAME_SIZE - output.size()) return false;
-        output.append(serialized);
-        output.push_back('\n');
-        return true;
+        std::array<char, 64 * 1024> buffer;
+        std::string_view received;
+        bool more_history{false};
+        while (!m_interrupted && !m_session.Closing()) {
+            const auto deadline{m_frame_started ? *m_frame_started + STREAM_TIMEOUT : m_last_request + IDLE_TIMEOUT};
+            if (Clock::now() >= deadline) break;
+            if (received.empty()) {
+                if (Ready(Sock::RecvEvent, more_history ? std::chrono::milliseconds{0} : POLL_INTERVAL)) {
+                    const auto n{m_sock.Recv(buffer.data(), buffer.size(), 0)};
+                    if (n == 0 || (n < 0 && IOErrorIsPermanent(WSAGetLastError()))) break;
+                    if (n > 0) received = {buffer.data(), static_cast<size_t>(n)};
+                }
+            }
+            if (!received.empty()) {
+                const auto newline{received.find('\n')};
+                if (!m_frame_started) m_frame_started = Clock::now();
+                m_frame.Append(received.substr(0, newline));
+                if (newline == received.npos) {
+                    received = {};
+                } else {
+                    received.remove_prefix(newline + 1);
+                    Query query{m_sock, m_interrupted};
+                    m_session.Process(m_frame.Data(), revisions.ChainRevision(), revisions.ScriptRevision(), query, m_output);
+                    m_frame.Clear();
+                    m_frame_started.reset();
+                    m_last_request = Clock::now();
+                    SendOutput();
+                }
+            }
+            more_history = !m_session.Closing() && Notify(revisions.ChainRevision(), revisions.ScriptRevision());
+        }
     }
 
-    Session session;
-    std::string frame;
-    std::string output;
-    size_t sent{0};
+private:
+    bool Ready(Sock::Event wanted, std::chrono::milliseconds timeout) const
+    {
+        Sock::Event occurred{};
+        if (!m_sock.Wait(timeout, wanted, &occurred)) {
+            if (WSAGetLastError() == WSAEINTR) return false;
+            throw EndSession{};
+        }
+        if (occurred & Sock::ErrorEvent) throw EndSession{};
+        return (occurred & wanted) != 0;
+    }
+
+    void SendOutput()
+    {
+        if (m_output.Data().empty()) return;
+        m_output.Append("\n");
+        std::string_view bytes{m_output.Data()};
+        const auto deadline{Clock::now() + STREAM_TIMEOUT};
+        while (!bytes.empty()) {
+            if (m_interrupted) throw EndSession{};
+            if (Clock::now() >= deadline) {
+                LogDebug(BCLog::NET, "Electrum response write deadline expired");
+                throw EndSession{};
+            }
+            if (!Ready(Sock::SendEvent, POLL_INTERVAL)) continue;
+            const auto n{m_sock.Send(bytes.data(), bytes.size(), MSG_NOSIGNAL)};
+            if (n > 0) bytes.remove_prefix(static_cast<size_t>(n));
+            else if (n == 0 || IOErrorIsPermanent(WSAGetLastError())) throw EndSession{};
+        }
+        m_output.Clear();
+    }
+
+    bool Notify(uint64_t chain_revision, uint64_t script_revision)
+    {
+        if (!m_session.HistoryDirty(script_revision) && !m_session.HeaderDirty(chain_revision)) return false;
+        const auto view{ActiveHistoryView(*m_node.chainman)};
+        auto notification{m_session.RefreshHeader(view.block, chain_revision)};
+        bool more_history{false};
+        if (notification.isNull() && m_session.HistoryDirty(script_revision) &&
+            m_fence.Ready(*m_node.validation_signals, view)) {
+            const Lease slot{m_limits.expensive_queries};
+            if (!slot) return false;
+            Query query{m_sock, m_interrupted};
+            more_history = m_session.RefreshHistory(view, script_revision, notification, [&query] { query.Check(); });
+        }
+        // Exactly one notification can be held by each connection. New
+        // revisions coalesce while a reader is stalled on its prior output.
+        if (!notification.isNull()) {
+            m_output.AppendJSON(notification);
+            SendOutput();
+        }
+        return more_history;
+    }
+
+    const Sock& m_sock;
+    NodeContext& m_node;
+    HistoryFence& m_fence;
+    Limits& m_limits;
+    const std::atomic<bool>& m_interrupted;
+    Session m_session;
+    FrameBuffer m_frame;
+    FrameBuffer m_output;
+    Clock::time_point m_last_request{Clock::now()};
+    std::optional<Clock::time_point> m_frame_started;
 };
-
-bool ReadClient(const Sock& sock, Client& client, const std::string& genesis_hash, uint64_t chain_revision, uint64_t script_revision)
-{
-    std::array<char, 4096> buffer;
-    const auto len{sock.Recv(buffer.data(), buffer.size(), 0)};
-    if (len <= 0) return len < 0 && !IOErrorIsPermanent(WSAGetLastError());
-
-    std::string_view bytes{buffer.data(), static_cast<size_t>(len)};
-    while (!bytes.empty()) {
-        const auto newline{bytes.find('\n')};
-        const auto part{bytes.substr(0, newline)};
-        if (part.size() > MAX_FRAME_SIZE - client.frame.size()) return false;
-        client.frame.append(part);
-        if (newline == bytes.npos) return true;
-
-        auto reply{client.session.Process(client.frame, genesis_hash, chain_revision, script_revision)};
-        client.frame.clear();
-        if (!client.Queue(reply)) return false;
-        if (client.session.Closing()) return !client.output.empty();
-        bytes.remove_prefix(newline + 1);
-    }
-    return true;
-}
-
-bool WriteClient(const Sock& sock, Client& client)
-{
-    const auto len{sock.Send(client.output.data() + client.sent, client.output.size() - client.sent, MSG_NOSIGNAL)};
-    if (len <= 0) return len < 0 && !IOErrorIsPermanent(WSAGetLastError());
-    client.sent += static_cast<size_t>(len);
-    if (client.sent != client.output.size()) return true;
-    client.output.clear();
-    client.sent = 0;
-    return !client.session.Closing();
-}
 
 } // namespace
 
-util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::StartForTests(uint16_t port, std::string genesis_hash, NodeContext& node)
+util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::Start(
+    uint16_t port, std::string genesis_hash, NodeContext& node, bool test_mode, bool test_barriers)
 {
+    const auto& args{*Assert(node.args)};
+    auto peers{ElectrumPeers::Create(args, BaseFeatures(genesis_hash), test_mode && args.GetBoolArg("-electrumtestallowlocalpeers", false))};
+    if (!peers) return util::Unexpected{std::move(peers).error()};
     const auto addr{LookupNumeric("127.0.0.1", port)};
     sockaddr_storage storage;
     auto* address{reinterpret_cast<sockaddr*>(&storage)};
     socklen_t address_size{sizeof(storage)};
-    if (!addr.GetSockAddr(address, &address_size)) return util::Unexpected{"Invalid Electrum test listen address."};
+    if (!addr.GetSockAddr(address, &address_size)) return util::Unexpected{"Invalid Electrum listen address."};
 
     auto sock{CreateSock(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
-    if (!sock) return util::Unexpected{"Cannot create Electrum test listen socket."};
+    if (!sock) return util::Unexpected{"Cannot create Electrum listen socket."};
 
 #ifdef WIN32
     constexpr int reuse_option{SO_EXCLUSIVEADDRUSE};
@@ -1312,25 +1679,27 @@ util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::Sta
 #endif
     if (sock->SetSockOpt(SOL_SOCKET, reuse_option, &SOCKET_OPTION_TRUE, sizeof(SOCKET_OPTION_TRUE)) == SOCKET_ERROR ||
         sock->Bind(address, address_size) == SOCKET_ERROR ||
-        sock->Listen(MAX_TEST_SESSIONS) == SOCKET_ERROR) {
-        return util::Unexpected{strprintf("Cannot listen for Electrum tests on %s: %s", addr.ToStringAddrPort(), NetworkErrorString(WSAGetLastError()))};
+        sock->Listen(MAX_SESSIONS) == SOCKET_ERROR) {
+        return util::Unexpected{strprintf("Cannot listen for Electrum on %s: %s", addr.ToStringAddrPort(), NetworkErrorString(WSAGetLastError()))};
     }
 
     try {
-        return std::unique_ptr<ElectrumServer>{new ElectrumServer{std::move(sock), std::move(genesis_hash), node}};
+        return std::unique_ptr<ElectrumServer>{new ElectrumServer{std::move(sock), *std::move(peers), node, test_mode, test_barriers}};
     } catch (const std::system_error& error) {
-        return util::Unexpected{strprintf("Cannot start Electrum test listener: %s", error.what())};
+        return util::Unexpected{strprintf("Cannot start Electrum listener: %s", error.what())};
     }
 }
 
-ElectrumServer::ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, NodeContext& node)
+ElectrumServer::ElectrumServer(std::unique_ptr<Sock> listener, std::unique_ptr<ElectrumPeers> peers, NodeContext& node, bool test_mode, bool test_barriers)
     : m_validation_signals{*Assert(node.validation_signals)},
-      m_events{std::make_shared<SubscriptionEvents>()}
+      m_events{std::make_shared<SubscriptionEvents>()},
+      m_peers{std::move(peers)}
 {
     m_validation_signals.RegisterSharedValidationInterface(m_events);
     try {
-        m_thread = std::thread{[this, listener = std::move(listener), genesis_hash = std::move(genesis_hash), &node] {
-            util::TraceThread("electrum", [&] { Run(listener, genesis_hash, node); });
+        m_peers->Start();
+        m_thread = std::thread{[this, listener = std::move(listener), &node, test_mode, test_barriers] {
+            util::TraceThread("electrum", [&] { Run(*listener, node, test_mode, test_barriers); });
         }};
     } catch (...) {
         m_validation_signals.UnregisterSharedValidationInterface(m_events);
@@ -1348,83 +1717,68 @@ ElectrumServer::~ElectrumServer()
 void ElectrumServer::Interrupt()
 {
     *m_interrupted = true;
+    m_peers->Interrupt();
 }
 
-void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, NodeContext& node) const
+void ElectrumServer::Run(const Sock& listener, NodeContext& node, bool test_mode, bool test_barriers) const
 {
-    // The listener thread owns subscriptions, pending output and all socket
-    // reads/writes. It shares only revision counters with validation.
-    TestBarriers test_barriers{*Assert(node.args), m_interrupted};
-    std::unordered_map<std::shared_ptr<const Sock>, Client> clients;
+    TestBarriers barriers{*Assert(node.args), m_interrupted, test_barriers};
     HistoryFence history_fence;
-    auto poll_interval{POLL_INTERVAL};
-    while (!*m_interrupted) {
-        Sock::EventsPerSock events;
-        events.try_emplace(listener, Sock::RecvEvent);
-        for (const auto& [sock, client] : clients) {
-            events.try_emplace(sock, client.output.empty() ? Sock::RecvEvent : Sock::SendEvent);
-        }
-        if (!listener->WaitMany(poll_interval, events)) {
-            const int error{WSAGetLastError()};
-            if (error == WSAEINTR) continue;
-            LogError("Electrum test listener failed waiting for sockets: %s", NetworkErrorString(error));
-            break;
-        }
-        if (*m_interrupted) break;
-        poll_interval = POLL_INTERVAL;
-        test_barriers.PollValidation(m_validation_signals);
-
-        for (auto it{clients.begin()}; it != clients.end();) {
-            auto& [sock, client]{*it};
-            const auto occurred{events.at(sock).occurred};
-            bool keep{!(occurred & Sock::ErrorEvent)};
-            if (keep && (occurred & Sock::RecvEvent)) {
-                keep = ReadClient(*sock, client, genesis_hash, m_events->ChainRevision(), m_events->ScriptRevision());
+    Limits limits;
+    struct Worker {
+        std::shared_ptr<std::atomic<bool>> done;
+        std::jthread thread;
+    };
+    std::list<Worker> workers;
+    try {
+        while (!*m_interrupted) {
+            Sock::Event occurred{};
+            if (!listener.Wait(POLL_INTERVAL, Sock::RecvEvent, &occurred)) {
+                if (WSAGetLastError() == WSAEINTR) continue;
+                LogError("Electrum listener failed waiting for sockets");
+                break;
             }
-            if (keep && (occurred & Sock::SendEvent)) keep = WriteClient(*sock, client);
-            it = keep ? std::next(it) : clients.erase(it);
-        }
-
-        if (!clients.empty() && !*m_interrupted) {
-            // Sample revisions before their source state so newer events can
-            // always cause a second pass. Capturing the chain takes cs_main;
-            // the fence, history reads and sends all run outside that lock.
-            const auto chain_revision{m_events->ChainRevision()};
-            const auto script_revision{m_events->ScriptRevision()};
-            const auto view{ActiveHistoryView(*node.chainman)};
-            bool history_ready{false};
-            for (auto it{clients.begin()}; it != clients.end() && !*m_interrupted;) {
-                auto& [sock, client]{*it};
-                if (!client.output.empty() || client.session.Closing()) {
-                    ++it;
-                    continue;
-                }
-                // At most one generated notification can wait behind a slow
-                // socket. Other changes coalesce in the subscription revisions.
-                auto notification{client.session.RefreshHeader(view.block, chain_revision)};
-                if (notification.isNull() && client.session.HistoryDirty(script_revision)) {
-                    history_ready = history_ready || history_fence.Ready(m_validation_signals, view);
-                    if (history_ready && client.session.RefreshHistory(view, script_revision, notification)) {
-                        poll_interval = std::chrono::milliseconds{0};
-                    }
-                }
-                it = !client.session.Closing() && client.Queue(notification) ? std::next(it) : clients.erase(it);
+            if (*m_interrupted) break;
+            std::erase_if(workers, [](const Worker& worker) { return worker.done->load(); });
+            barriers.PollValidation(m_validation_signals);
+            if (occurred & Sock::ErrorEvent) {
+                LogError("Electrum listener closed unexpectedly");
+                break;
             }
-        }
-
-        if (events.at(listener).occurred & Sock::RecvEvent) {
-            auto sock{listener->Accept(nullptr, nullptr)};
-            if (sock && clients.size() < MAX_TEST_SESSIONS && sock->IsSelectable() && sock->SetNonBlocking()) {
+            if (!(occurred & Sock::RecvEvent)) continue;
+            auto sock{listener.Accept(nullptr, nullptr)};
+            if (!sock || workers.size() >= MAX_SESSIONS || !sock->IsSelectable() || !sock->SetNonBlocking()) continue;
 #ifdef SO_NOSIGPIPE
-                if (sock->SetSockOpt(SOL_SOCKET, SO_NOSIGPIPE, &SOCKET_OPTION_TRUE, sizeof(SOCKET_OPTION_TRUE)) == SOCKET_ERROR) continue;
+            if (sock->SetSockOpt(SOL_SOCKET, SO_NOSIGPIPE, &SOCKET_OPTION_TRUE, sizeof(SOCKET_OPTION_TRUE)) == SOCKET_ERROR) continue;
 #endif
-                clients.try_emplace(std::move(sock), node, test_barriers);
+            // Allocate the list entry before starting the thread. All workers
+            // finish before their shared budgets, fence, and test hooks die.
+            auto& worker{workers.emplace_back(std::make_shared<std::atomic<bool>>(false), std::jthread{})};
+            try {
+                worker.thread = std::jthread{[&, done = worker.done, socket = std::move(sock)]() mutable {
+                    try {
+                        util::ThreadRename("electrumclient");
+                        Client{*socket, node, barriers, history_fence, limits, *m_peers, *m_interrupted, test_mode}.Run(*m_events);
+                    } catch (const EndSession&) {
+                    } catch (const UniValue&) {
+                        // A subscription refresh can exhaust its query timing
+                        // budget. The protocol has no notification error.
+                    } catch (const std::exception&) {
+                        LogError("Electrum session processing failed");
+                    }
+                    *done = true;
+                    socket.reset();
+                }};
+            } catch (const std::system_error&) {
+                workers.pop_back();
+                LogError("Cannot start Electrum session thread");
             }
-        } else if (events.at(listener).occurred & Sock::ErrorEvent) {
-            LogError("Electrum test listen socket closed unexpectedly");
-            break;
         }
+    } catch (const std::exception&) {
+        LogError("Electrum listener processing failed");
     }
+    *m_interrupted = true;
+    m_peers->Interrupt();
 }
 
 } // namespace node

@@ -6,8 +6,8 @@ The baseline is `b12bd452ab11a3bfc0068d15165feadec745e68e`, including released
 Roots.3 and exact Core v32.1. It has `txospenderindex`, but no script-history
 index or Electrum listener. L2 must preserve existing spender-index data and
 RPC behavior while adding the merged upstream history backend. Archival blocks,
-the history indexes and `txindex` (or proven equivalent lookup coverage) are
-the complete-service baseline; L8 owns readiness and missing-data errors.
+`txoscriptindex`, `txospenderindex`, and `txindex` are required for the
+enabled service. L8 defines readiness and missing-data errors.
 
 ## Immutable references and targets
 
@@ -121,14 +121,14 @@ binary hashes with double-SHA256 and the supplied position bits. Checkpoint
 roots include headers 0 through cp_height; odd Merkle layers duplicate the last
 hash (`E04.status`, `E05.endianness`, `E05.header_proof`, `E05.odd_merkle`).
 
-The regtest listener owns the subscriptions, socket output and last delivered
-values on one thread. Subscription event callbacks only advance change counters. A tip
+Each session owns its subscriptions, socket output and last delivered values
+on its worker thread. Subscription event callbacks only advance change counters. A tip
 change invalidates header and script subscriptions. Mempool admission or
 removal invalidates script subscriptions. A replacement emits both mempool
 events, and a block connection covers mined removals. Script invalidation is
 conservative so that spends and changes to an unconfirmed transaction's
 parents are included. Repeated events use the same fixed-size counters, and
-the listener rotates through scripts when a client can accept output.
+the session rotates through its scripts when it can accept output.
 
 The listener samples a change counter before reading an initial value and
 queues the reply before any notification. Later script reads wait for a
@@ -144,8 +144,10 @@ unavailable or exceeds its limit closes the session; a new subscribe can
 return the appropriate error. Unsubscribing removes the session's entry before
 its reply and closing the socket releases all its subscriptions.
 
-The optional peer/metadata settings use valid empty/false values above; they do
-not remove mandatory methods. AuxPoW, name resolution and other altcoin methods,
+The optional peer/metadata settings use the empty and false values above
+by default. See [running the listener](roots-electrum.md) for loopback access,
+TLS termination, peer address policy and enforced resource limits.
+AuxPoW, name resolution and other altcoin methods,
 pre 1.4 address/header methods and Roots management RPCs return method-not-found.
 Missing indexes/pruned blocks/index lag must never imply complete empty history.
 

@@ -68,9 +68,9 @@ std::optional<ScriptHistoryError> ScriptHistoryView::Check(ChainstateManager& ch
 
 util::Expected<ScriptHistory, ScriptHistoryError> FindScriptHistory(
     const NodeContext& node, const ScriptHistoryOptions& options,
-    const std::function<void()>& interruption_point)
+    const std::function<void()>& interruption_point, const std::function<void()>& scan_interrupt)
 try {
-    const auto& [script_hashes, scripts, start_height, requested_end_height, asof, include_mempool, include_spending_transactions, require_complete, wait_for_index_sync]{options};
+    const auto& [script_hashes, scripts, start_height, requested_end_height, asof, include_mempool, include_spending_transactions, require_complete, wait_for_index_sync, max_mempool_vsize, max_mempool_entries, max_transactions]{options};
     const auto syncing_error{wait_for_index_sync ? ScriptHistoryErrorKind::UNAVAILABLE : ScriptHistoryErrorKind::RETRY};
     const auto index_synced{[wait_for_index_sync](const BaseIndex& index) {
         return wait_for_index_sync ? index.BlockUntilSyncedToCurrentChain() : index.GetSummary().synced;
@@ -125,8 +125,14 @@ try {
 
     uint64_t remaining_bytes{MAX_SCRIPT_HISTORY_BYTES};
     std::set<std::pair<uint256, Txid>> counted_transactions;
+    const auto check_transaction_count{[&] {
+        if (max_transactions && counted_transactions.size() > max_transactions) {
+            throw ScriptHistoryError{ScriptHistoryErrorKind::LIMIT, strprintf("Script history exceeds %u transactions.", max_transactions)};
+        }
+    }};
     const auto count_transaction{[&](const CTransaction& tx, const uint256& block_hash, const char* guidance) {
         if (!counted_transactions.emplace(block_hash, tx.GetHash()).second) return false;
+        check_transaction_count();
         const auto size{tx.ComputeTotalSize()};
         if (size > remaining_bytes) throw ScriptHistoryBudgetError(guidance);
         remaining_bytes -= size;
@@ -139,7 +145,7 @@ try {
     {
         std::map<std::pair<int32_t, uint32_t>, ScriptHistoryTransaction> by_position;
         for (const uint256& hash : script_hashes) {
-            auto result{g_txoscriptindex->Find(hash, start_height, end_height, remaining_bytes)};
+            auto result{g_txoscriptindex->Find(hash, start_height, end_height, remaining_bytes, scan_interrupt, max_transactions)};
             if (!result) {
                 const auto kind{result.error().starts_with("Script history index lookup limit exceeded")
                                     ? ScriptHistoryErrorKind::LIMIT : ScriptHistoryErrorKind::UNAVAILABLE};
@@ -157,6 +163,7 @@ try {
         matches.reserve(by_position.size());
         for (auto& [_, match] : by_position) {
             counted_transactions.emplace(match.block->hash, match.tx->GetHash());
+            check_transaction_count();
             std::ranges::sort(match.outputs, {}, &ScriptHistoryTransaction::Output::index);
             matches.push_back(std::move(match));
         }
@@ -177,12 +184,14 @@ try {
     std::unordered_map<Txid, CAmount, SaltedTxidHasher> mempool_fees;
     // Allow cancellation before collecting live chain/mempool state. No locks are held.
     if (interruption_point) interruption_point();
+    if (scan_interrupt) scan_interrupt();
     if (!asof) {
         // Keep the chain fixed across the UTXO reads and the mempool snapshot.
         LOCK(cs_main);
         if (const auto error{view.Check(chainman)}) return util::Unexpected{*error};
         const CCoinsViewCache& coins{chainman.ActiveChainstate().CoinsTip()};
         for (auto& match : matches) {
+            if (scan_interrupt) scan_interrupt();
             for (auto& output : match.outputs) {
                 output.spent = !match.IsUnspendable(output.index) &&
                                !coins.PeekCoin(COutPoint{match.tx->GetHash(), output.index});
@@ -194,10 +203,15 @@ try {
         }
         if (pool) {
             LOCK(pool->cs);
+            if ((max_mempool_vsize && pool->GetTotalTxSize() > max_mempool_vsize) ||
+                (max_mempool_entries && pool->mapTx.size() > max_mempool_entries)) {
+                return Failure(ScriptHistoryErrorKind::LIMIT, "Mempool snapshot is too large for a script history query.");
+            }
             if (require_complete) mempool_fees.reserve(pool->mapTx.size());
             if (!requested_end_height) mempool_txs.reserve(pool->mapTx.size());
             if (require_complete || !requested_end_height) {
                 for (const CTxMemPoolEntry& entry : pool->mapTx) {
+                    if (scan_interrupt) scan_interrupt();
                     if (require_complete) mempool_fees.emplace(entry.GetTx().GetHash(), entry.GetFee());
                     if (!requested_end_height) mempool_txs.push_back(entry.GetSharedTx());
                 }
@@ -218,6 +232,7 @@ try {
         // Scan the immutable transactions without either validation lock.
         const size_t confirmed_count{matches.size()};
         for (const auto& tx : mempool_txs) {
+            if (scan_interrupt) scan_interrupt();
             ScriptHistoryTransaction match{util::NotNull{tx}, std::nullopt, {}};
             for (const uint32_t index : std::views::iota(uint32_t{0}, tx->vout.size())) {
                 const CScript& script{tx->vout[index].scriptPubKey};
@@ -240,6 +255,7 @@ try {
             }
         }
         for (const auto& tx : mempool_txs) {
+            if (scan_interrupt) scan_interrupt();
             if (unspent_outputs.empty()) break;
             for (const auto& input : tx->vin) {
                 const auto it{unspent_outputs.find(input.prevout)};
@@ -285,6 +301,7 @@ try {
                 return Failure(syncing_error, asof ? "txospenderindex is still syncing to the asof block." : "txospenderindex is still syncing.");
             }
             while (!unresolved_outputs.empty()) {
+                if (scan_interrupt) scan_interrupt();
                 const COutPoint outpoint{unresolved_outputs.begin()->first};
                 const auto result{g_txospenderindex->FindSpender(outpoint)};
                 if (!result) {

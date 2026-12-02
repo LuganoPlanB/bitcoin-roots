@@ -40,7 +40,7 @@ struct PackageSubmissionError {
  * policy failures remain in the returned result, including partial acceptance.
  */
 util::Expected<PackageMempoolAcceptResult, PackageSubmissionError> SubmitPackage(
-    NodeContext& node, const Package& txns, std::optional<CFeeRate> client_maxfeerate);
+    NodeContext& node, const Package& txns, std::optional<CFeeRate> client_maxfeerate, bool wait_callback = true);
 } // namespace node
 
 #endif // BITCOIN_NODE_TRANSACTION_SUBMISSION_H
