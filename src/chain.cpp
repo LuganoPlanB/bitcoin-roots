@@ -15,6 +15,7 @@ std::string CBlockIndex::ToString() const
 
 void CChain::SetTip(CBlockIndex& block)
 {
+    if (const auto* tip{Tip()}; tip && block.GetAncestor(tip->nHeight) != tip) ++m_reorg_count;
     CBlockIndex* pindex = &block;
     vChain.resize(pindex->nHeight + 1);
     while (pindex && vChain[pindex->nHeight] != pindex) {

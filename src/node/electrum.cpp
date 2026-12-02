@@ -8,6 +8,7 @@
 #include <compat/compat.h>
 #include <logging.h>
 #include <netbase.h>
+#include <node/electrum_history.h>
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <tinyformat.h>
@@ -20,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <iterator>
 #include <optional>
 #include <string_view>
@@ -52,10 +54,11 @@ constexpr std::array TEST_VERSIONS{
     ProtocolVersion{"1.6", {1, 6, 0}},
 };
 
-enum class Method { VERSION, FEATURES, EMPTY_STRING, PING };
+enum class Method { VERSION, FEATURES, EMPTY_STRING, PING, HISTORY, MEMPOOL, BALANCE, UNSPENT };
 struct MethodEntry {
     std::string_view name;
     Method handler;
+    bool takes_script_hash{false};
 };
 // This table is independent of the node's management RPC dispatch.
 constexpr std::array METHODS{
@@ -64,6 +67,10 @@ constexpr std::array METHODS{
     MethodEntry{"server.banner", Method::EMPTY_STRING},
     MethodEntry{"server.donation_address", Method::EMPTY_STRING},
     MethodEntry{"server.ping", Method::PING},
+    MethodEntry{"blockchain.scripthash.get_history", Method::HISTORY, true},
+    MethodEntry{"blockchain.scripthash.get_mempool", Method::MEMPOOL, true},
+    MethodEntry{"blockchain.scripthash.get_balance", Method::BALANCE, true},
+    MethodEntry{"blockchain.scripthash.listunspent", Method::UNSPENT, true},
 };
 
 std::optional<Version> ParseVersion(const UniValue& value)
@@ -95,9 +102,52 @@ UniValue ErrorReply(int code, const char* message, const UniValue& id = NullUniV
     return JSONRPCReplyObj(NullUniValue, JSONRPCError(code, message), id, version);
 }
 
+UniValue ScriptHashResult(Method method, const UniValue& params, const NodeContext& node)
+{
+    const auto& argument{params.isObject() ? params["scripthash"] : params[0]};
+    const auto script_hash{params.size() == 1 && argument.isStr() ? uint256::FromHex(argument.get_str()) : std::nullopt};
+    if (!script_hash) throw JSONRPCError(RPC_INVALID_PARAMS, "Expected a 32-byte hexadecimal scripthash");
+
+    const auto history{ReadElectrumScriptHistory(node, *script_hash)};
+    if (!history) {
+        const int code{history.error().kind == ScriptHistoryErrorKind::LIMIT ? 1 : 2};
+        throw JSONRPCError(code, history.error().message);
+    }
+
+    if (method == Method::BALANCE) {
+        UniValue balance{UniValue::VOBJ};
+        balance.pushKV("confirmed", history->confirmed);
+        balance.pushKV("unconfirmed", history->unconfirmed);
+        return balance;
+    }
+
+    UniValue rows{UniValue::VARR};
+    if (method == Method::UNSPENT) {
+        for (const auto& utxo : history->unspent) {
+            UniValue row{UniValue::VOBJ};
+            row.pushKV("tx_hash", utxo.tx_hash);
+            row.pushKV("tx_pos", utxo.tx_pos);
+            row.pushKV("height", utxo.height);
+            row.pushKV("value", utxo.value);
+            rows.push_back(std::move(row));
+        }
+    } else {
+        for (const auto& entry : history->history) {
+            if (method == Method::MEMPOOL && !entry.fee) continue;
+            UniValue row{UniValue::VOBJ};
+            row.pushKV("tx_hash", entry.tx_hash);
+            row.pushKV("height", entry.height);
+            if (entry.fee) row.pushKV("fee", *entry.fee);
+            rows.push_back(std::move(row));
+        }
+    }
+    return rows;
+}
+
 class Session
 {
 public:
+    explicit Session(const NodeContext& node) : m_node{node} {}
     /** A null return means no response, including notification-only batches. */
     UniValue Process(std::string_view frame, const std::string& genesis_hash);
     bool Closing() const { return m_closing; }
@@ -106,6 +156,7 @@ private:
     UniValue Request(const UniValue& request, bool first_message, const std::string& genesis_hash);
     UniValue Negotiate(const UniValue& params, bool first_message);
 
+    const NodeContext& m_node;
     bool m_first_message{true};
     bool m_version_requested{false};
     bool m_closing{false};
@@ -204,7 +255,7 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
         if (request.exists("params") && !params.isArray() && !(has_version && params.isObject())) {
             throw JSONRPCError(RPC_INVALID_PARAMS, "Expected structured parameters");
         }
-        if (handler->handler != Method::VERSION && !params.empty()) {
+        if (handler->handler != Method::VERSION && !handler->takes_script_hash && !params.empty()) {
             throw JSONRPCError(RPC_INVALID_PARAMS, "Method takes no arguments");
         }
 
@@ -220,9 +271,18 @@ UniValue Session::Request(const UniValue& request, bool first_message, const std
             break;
         case Method::PING:
             break;
+        case Method::HISTORY:
+        case Method::MEMPOOL:
+        case Method::BALANCE:
+        case Method::UNSPENT:
+            if (!notification) result = ScriptHashResult(handler->handler, params, m_node);
+            break;
         }
     } catch (UniValue& err) {
         error = std::move(err);
+    } catch (const std::exception& err) {
+        LogError("Electrum request failed: %s", err.what());
+        error = JSONRPCError(2, "Requested data is unavailable");
     }
     if (notification) return NullUniValue;
     return JSONRPCReplyObj(std::move(result), std::move(error), id, version);
@@ -247,6 +307,8 @@ UniValue Session::Process(std::string_view frame, const std::string& genesis_has
 }
 
 struct Client {
+    explicit Client(const NodeContext& node) : session{node} {}
+
     Session session;
     std::string frame;
     std::string output;
@@ -294,7 +356,7 @@ bool WriteClient(const Sock& sock, Client& client)
 
 } // namespace
 
-util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::StartForTests(uint16_t port, std::string genesis_hash)
+util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::StartForTests(uint16_t port, std::string genesis_hash, const NodeContext& node)
 {
     const auto addr{LookupNumeric("127.0.0.1", port)};
     sockaddr_storage storage;
@@ -317,15 +379,15 @@ util::Expected<std::unique_ptr<ElectrumServer>, std::string> ElectrumServer::Sta
     }
 
     try {
-        return std::unique_ptr<ElectrumServer>{new ElectrumServer{std::move(sock), std::move(genesis_hash)}};
+        return std::unique_ptr<ElectrumServer>{new ElectrumServer{std::move(sock), std::move(genesis_hash), node}};
     } catch (const std::system_error& error) {
         return util::Unexpected{strprintf("Cannot start Electrum test listener: %s", error.what())};
     }
 }
 
-ElectrumServer::ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash)
-    : m_thread{[this, listener = std::move(listener), genesis_hash = std::move(genesis_hash)] {
-          util::TraceThread("electrum", [&] { Run(listener, genesis_hash); });
+ElectrumServer::ElectrumServer(std::shared_ptr<const Sock> listener, std::string genesis_hash, const NodeContext& node)
+    : m_thread{[this, listener = std::move(listener), genesis_hash = std::move(genesis_hash), &node] {
+          util::TraceThread("electrum", [&] { Run(listener, genesis_hash, node); });
       }}
 {
 }
@@ -341,7 +403,7 @@ void ElectrumServer::Interrupt()
     m_interrupted = true;
 }
 
-void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash) const
+void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std::string& genesis_hash, const NodeContext& node) const
 {
     std::unordered_map<std::shared_ptr<const Sock>, Client> clients;
     while (!m_interrupted) {
@@ -372,7 +434,7 @@ void ElectrumServer::Run(const std::shared_ptr<const Sock>& listener, const std:
 #ifdef SO_NOSIGPIPE
                 if (sock->SetSockOpt(SOL_SOCKET, SO_NOSIGPIPE, &SOCKET_OPTION_TRUE, sizeof(SOCKET_OPTION_TRUE)) == SOCKET_ERROR) continue;
 #endif
-                clients.try_emplace(std::move(sock));
+                clients.try_emplace(std::move(sock), node);
             }
         } else if (events.at(listener).occurred & Sock::ErrorEvent) {
             LogError("Electrum test listen socket closed unexpectedly");

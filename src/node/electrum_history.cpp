@@ -1,0 +1,104 @@
+// Copyright (c) The Bitcoin Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <node/electrum_history.h>
+
+#include <crypto/sha256.h>
+#include <span.h>
+#include <util/strencodings.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <tuple>
+#include <utility>
+
+namespace node {
+namespace {
+constexpr size_t MAX_HISTORY_TRANSACTIONS{50'000};
+
+struct PositionedEntry {
+    ElectrumHistoryEntry entry;
+    uint32_t offset;
+    const ScriptHistoryTransaction* match{nullptr};
+};
+
+bool HistoryOrder(const PositionedEntry& a, const PositionedEntry& b)
+{
+    const bool a_confirmed{!a.entry.fee};
+    const bool b_confirmed{!b.entry.fee};
+    if (a_confirmed != b_confirmed) return a_confirmed;
+    if (a_confirmed) return std::tie(a.entry.height, a.offset) < std::tie(b.entry.height, b.offset);
+    // Display-order transaction IDs break ties within each mempool height.
+    if (a.entry.height != b.entry.height) return a.entry.height > b.entry.height;
+    return a.entry.tx_hash < b.entry.tx_hash;
+}
+} // namespace
+
+util::Expected<ElectrumScriptHistory, ScriptHistoryError> ReadElectrumScriptHistory(
+    const NodeContext& node, const uint256& script_hash)
+{
+    auto history{FindScriptHistory(node, {.script_hashes = {script_hash}, .require_complete = true})};
+    if (!history) return util::Unexpected{std::move(history).error()};
+    if (!history->pruned_blocks.empty()) {
+        return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::UNAVAILABLE, "Script history block data has been pruned."}};
+    }
+
+    // The backend reconciles receive and spend matches on the same transaction.
+    const size_t size{history->matches.size() + history->extra_spenders.size()};
+    if (size > MAX_HISTORY_TRANSACTIONS) {
+        return util::Unexpected{ScriptHistoryError{ScriptHistoryErrorKind::LIMIT, "Script history exceeds 50000 transactions."}};
+    }
+    std::vector<PositionedEntry> ordered;
+    ordered.reserve(size);
+    const auto position{[&](const CTransaction& tx, const std::optional<ScriptHistoryTransaction::BlockPosition>& block) -> PositionedEntry {
+        if (block) return {{tx.GetHash().GetHex(), block->height, std::nullopt}, block->tx_offset};
+        const auto& mempool{history->mempool.at(tx.GetHash())};
+        return {{tx.GetHash().GetHex(), mempool.has_unconfirmed_inputs ? -1 : 0, mempool.fee}, 0};
+    }};
+    for (const auto& match : history->matches) {
+        auto entry{position(*match.tx, match.block)};
+        entry.match = &match;
+        ordered.push_back(std::move(entry));
+    }
+    for (const auto& spender : history->extra_spenders) ordered.push_back(position(*spender.tx, spender.block));
+    std::ranges::sort(ordered, HistoryOrder);
+
+    ElectrumScriptHistory result;
+    result.history.reserve(size);
+    for (auto& [entry, offset, match] : ordered) {
+        if (match) {
+            for (const auto& output : match->outputs) {
+                if (match->IsUnspendable(output.index)) continue;
+                const CAmount value{match->tx->vout[output.index].nValue};
+                if (match->block) {
+                    // The confirmed balance includes coins spent only by the mempool.
+                    if (!output.spent || output.spent_in_mempool) result.confirmed += value;
+                    if (output.spent_in_mempool) result.unconfirmed -= value;
+                } else if (!output.spent) {
+                    result.unconfirmed += value;
+                }
+                if (!output.spent) {
+                    result.unspent.push_back({entry.tx_hash, output.index, match->block ? entry.height : 0, value});
+                }
+            }
+        }
+        result.history.push_back(std::move(entry));
+    }
+    return result;
+}
+
+std::optional<std::string> ElectrumHistoryStatus(std::span<const ElectrumHistoryEntry> history)
+{
+    if (history.empty()) return std::nullopt;
+    CSHA256 hash;
+    for (const auto& entry : history) {
+        const std::string segment{entry.tx_hash + ":" + std::to_string(entry.height) + ":"};
+        hash.Write(UCharCast(segment.data()), segment.size());
+    }
+    std::array<unsigned char, CSHA256::OUTPUT_SIZE> digest;
+    hash.Finalize(digest.data());
+    return HexStr(digest);
+}
+} // namespace node

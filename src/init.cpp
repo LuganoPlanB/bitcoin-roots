@@ -2508,7 +2508,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
 #ifdef ENABLE_ELECTRUM_TESTS
     if (electrum_test_port) {
-        auto server{node::ElectrumServer::StartForTests(*electrum_test_port, chainparams.GetConsensus().hashGenesisBlock.GetHex())};
+        auto server{node::ElectrumServer::StartForTests(*electrum_test_port, chainparams.GetConsensus().hashGenesisBlock.GetHex(), node)};
         if (!server) return InitError(Untranslated(server.error()));
         node.electrum = *std::move(server);
     }

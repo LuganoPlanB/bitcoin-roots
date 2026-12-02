@@ -380,6 +380,7 @@ class CChain
 {
 private:
     std::vector<CBlockIndex*> vChain;
+    uint64_t m_reorg_count{0};
 
 public:
     CChain() = default;
@@ -438,6 +439,9 @@ public:
 
     /** Set/initialize a chain with a given tip. */
     void SetTip(CBlockIndex& block);
+
+    /** Changes whenever a tip is disconnected, including a reorg back to the same tip. */
+    uint64_t GetReorgCount() const { return m_reorg_count; }
 
     /** Find the last common block between this chain and a block index entry. */
     const CBlockIndex* FindFork(const CBlockIndex& index) const;

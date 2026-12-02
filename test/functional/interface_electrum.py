@@ -5,19 +5,27 @@
 """Exercise the incomplete Electrum protocol on the regtest-only listener."""
 
 from contextlib import contextmanager
+from decimal import Decimal
+import hashlib
 import json
 import select
 import socket
+import time
 
+from test_framework.blocktools import create_block, create_coinbase
+from test_framework.messages import COutPoint, CTransaction, CTxIn, CTxOut
+from test_framework.script import CScript, OP_TRUE
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises
+from test_framework.wallet import MiniWallet
 
 
 PING = {"jsonrpc": "2.0", "method": "server.ping", "id": 0}
 VERSION = {"jsonrpc": "2.0", "method": "server.version", "id": "version"}
 MAX_FRAME_SIZE = 16 * 1024 * 1024
 MAX_BATCH_ITEMS = 64
+SCRIPT_METHODS = ("get_history", "get_mempool", "get_balance", "listunspent")
 
 
 def frame(request):
@@ -35,6 +43,26 @@ def read_error(stream, code, request_id=None):
     assert_equal(response["id"], request_id)
     assert_equal(response["error"]["code"], code)
     assert response["error"]["message"]
+    return response["error"]["message"]
+
+
+def script_request(method, params):
+    return dict(PING, method="blockchain.scripthash." + method, params=params)
+
+
+def script_hash(script):
+    return hashlib.sha256(script).digest()[::-1].hex()
+
+
+def history_entry(txid, height, fee=None):
+    row = {"tx_hash": txid, "height": height}
+    if fee is not None:
+        row["fee"] = fee
+    return row
+
+
+def unspent(txid, pos, height, value):
+    return {"tx_hash": txid, "tx_pos": pos, "height": height, "value": value}
 
 
 class ElectrumInterfaceTest(BitcoinTestFramework):
@@ -99,8 +127,8 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
                 sock.sendall(frame(dict(PING, method=method)))
                 assert_equal(json.loads(stream.readline()), reply(""))
 
-            for method in ("stop", "getblockcount", "getwalletinfo", "dumpprivkey", "gettxoscripthistory",
-                           "blockchain.scripthash.get_history", "server.peers.subscribe"):
+            for method in ("stop", "getblockcount", "getwalletinfo", "dumpprivkey", "getscripthistory",
+                           "blockchain.scripthash.subscribe", "blockchain.scriptpubkey.get_history", "server.peers.subscribe"):
                 sock.sendall(frame(dict(PING, method=method)))
                 read_error(stream, -32601, 0)
             assert_equal(self.nodes[0].getblockcount(), 0)
@@ -239,6 +267,215 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
             read_error(stream, 1)
             assert_equal(json.loads(stream.readline()), reply())
 
+    def wait_for_history_indexes(self):
+        node = self.nodes[0]
+        height = node.getblockcount()
+        self.wait_until(lambda: node.getindexinfo() == {
+            index: {"synced": True, "best_block_height": height}
+            for index in ("txoscriptindex", "txospenderindex")
+        })
+
+    def test_script_queries(self):
+        self.log.info("E04.history/mempool/balance/utxos: indexed receives, spends, reorg and expiry")
+        node = self.nodes[0]
+        empty_hash = "00" * 32
+        args = ["-listen=0", self.port_arg, "-txoscriptindex", "-mempoolexpiry=1"]
+
+        # A missing receive or spend index is an application error, even for an empty hash.
+        with self.session() as (sock, stream):
+            sock.sendall(frame(script_request("get_history", [empty_hash])))
+            assert "txoscriptindex" in read_error(stream, 2, 0)
+        self.restart_node(0, args)
+        with self.session() as (sock, stream):
+            sock.sendall(frame(script_request("get_history", [empty_hash])))
+            assert "txospenderindex" in read_error(stream, 2, 0)
+        self.restart_node(0, [*args, "-txospenderindex"])
+        self.wait_for_history_indexes()
+        for protocol in (None, "1.4", "1.4.1", "1.4.2", "1.4.3", "1.6"):
+            with self.session() as (sock, stream):
+                if protocol is not None:
+                    sock.sendall(frame(dict(VERSION, params=["history fixture", protocol])))
+                    assert_equal(json.loads(stream.readline())["result"][1], protocol)
+                legacy_request = {"method": "blockchain.scripthash.get_history", "params": [empty_hash], "id": 0}
+                sock.sendall(frame(legacy_request))
+                assert_equal(json.loads(stream.readline()), {"result": [], "error": None, "id": 0})
+
+        source = MiniWallet(node, tag_name="electrum-source")
+        target = MiniWallet(node, tag_name="electrum-target")
+        self.generate(source, 104)
+        target_hash = script_hash(target.get_output_script())
+
+        # Use the pinned protocol endianness fixture as an additional real output.
+        pinned_script = bytes.fromhex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac")
+        pinned_hash = "8b01df4e368ea28f8dc0423bcf7a4923e3a12d307c875e47a0cfbf90b5c39161"
+        assert_equal(script_hash(pinned_script), pinned_hash)
+        first_value, second_value, pinned_value = 100_000, 200_000, 300_000
+        funding = source.create_self_transfer(fee=Decimal("0.00001000"), confirmed_only=True)["tx"]
+        funding.vout[0].nValue -= first_value + second_value + pinned_value
+        funding.vout.extend((
+            CTxOut(first_value, target.get_output_script()),
+            CTxOut(second_value, target.get_output_script()),
+            CTxOut(pinned_value, pinned_script),
+        ))
+        funding_id = node.sendrawtransaction(funding.serialize().hex())
+        self.generate(source, 1)
+        funding_height = node.getblockcount()
+        self.wait_for_history_indexes()
+        target.rescan_utxos()
+        source.rescan_utxos()
+
+        with self.session() as (sock, stream):
+            sock.sendall(frame(dict(VERSION, params=["history fixture", "1.6"])))
+            assert_equal(json.loads(stream.readline())["result"][1], "1.6")
+
+            def call(method, params):
+                sock.sendall(frame(script_request(method, params)))
+                response = json.loads(stream.readline())
+                assert_equal(response, reply(response["result"]))
+                return response["result"]
+
+            def check_state(phase, confirmed_entries, mempool_entries, balance, utxos):
+                actual = {method: call(method, [target_hash]) for method in SCRIPT_METHODS}
+                assert_equal(actual, {
+                    "get_history": confirmed_entries + mempool_entries,
+                    "get_mempool": mempool_entries,
+                    "get_balance": {"confirmed": balance[0], "unconfirmed": balance[1]},
+                    "listunspent": utxos,
+                })
+                self.log.debug("E04.socket_fixture %s", json.dumps({"phase": phase, "result": actual}))
+
+            for bad_params in ([], [0], [None], ["00"], ["zz" * 32], {"unknown": empty_hash},
+                               {"scripthash": empty_hash, "unknown": 0}):
+                sock.sendall(frame(script_request("get_history", bad_params)))
+                read_error(stream, -32602, 0)
+            for method in SCRIPT_METHODS:
+                assert_equal(call(method, {"scripthash": empty_hash.upper()}),
+                             {"confirmed": 0, "unconfirmed": 0} if method == "get_balance" else [])
+            received = [history_entry(funding_id, funding_height)]
+            assert_equal(call("get_history", {"scripthash": pinned_hash.upper()}), received)
+            assert_equal(call("get_history", [bytes.fromhex(pinned_hash)[::-1].hex()]), [])
+
+            initial_utxos = [unspent(funding_id, 1, funding_height, first_value),
+                             unspent(funding_id, 2, funding_height, second_value)]
+            total = first_value + second_value
+            check_state("funded", received, [], (total, 0), initial_utxos)
+
+            spend_fee, parent_fee, child_fee = 1100, 1200, 1300
+            spend = target.create_self_transfer(
+                utxo_to_spend=target.get_utxo(txid=funding_id, vout=1),
+                fee=Decimal(spend_fee) / 100_000_000,
+            )["tx"]
+            spend.vout[0].scriptPubKey = source.get_output_script()
+            spend_id = node.sendrawtransaction(spend.serialize().hex())
+            parent = target.create_self_transfer(
+                utxo_to_spend=target.get_utxo(txid=funding_id, vout=2),
+                fee=Decimal(parent_fee) / 100_000_000,
+            )
+            parent_id = node.sendrawtransaction(parent["hex"])
+            child = target.create_self_transfer(utxo_to_spend=parent["new_utxo"], fee=Decimal(child_fee) / 100_000_000)
+            child_id = node.sendrawtransaction(child["hex"])
+            node.prioritisetransaction(parent_id, 0, 5000)
+
+            pending = sorted([history_entry(spend_id, 0, spend_fee), history_entry(parent_id, 0, parent_fee)],
+                             key=lambda row: row["tx_hash"]) + [history_entry(child_id, -1, child_fee)]
+            child_value = second_value - parent_fee - child_fee
+            pending_utxos = [unspent(child_id, 0, 0, child_value)]
+            check_state("mempool", received, pending, (total, child_value - total), pending_utxos)
+
+            # Reverse the order of the independent txids so block order and txid order differ.
+            block_order = sorted([spend_id, parent_id], reverse=True) + [child_id]
+            mined = self.generateblock(node, source.get_address(), block_order)["hash"]
+            height = node.getblockcount()
+            assert_equal(node.getblock(mined)["tx"][1:], block_order)
+            self.wait_for_history_indexes()
+            check_state("mined", received + [history_entry(txid, height) for txid in block_order], [],
+                        (child_value, 0), [unspent(child_id, 0, height, child_value)])
+
+            node.invalidateblock(mined)
+            self.generateblock(node, source.get_address(), [])
+            assert_equal(set(node.getrawmempool()), set(block_order))
+            self.wait_for_history_indexes()
+            check_state("reorg", received, pending, (total, child_value - total), pending_utxos)
+
+            node.setmocktime(int(time.time()) + 7200)
+            unrelated = source.create_self_transfer(confirmed_only=True)
+            expiry_trigger = node.sendrawtransaction(unrelated["hex"])
+            assert_equal(node.getrawmempool(), [expiry_trigger])
+            check_state("expired", received, [], (total, 0), initial_utxos)
+            self.log.debug("E04.reference_inputs %s", json.dumps({
+                "funding_id": funding_id, "funding_height": funding_height,
+                "first_value": first_value, "second_value": second_value,
+                "spend_id": spend_id, "parent_id": parent_id, "child_id": child_id,
+                "spend_fee": spend_fee, "parent_fee": parent_fee, "child_fee": child_fee,
+                "mined_height": height, "block_order": block_order,
+            }))
+
+    def test_history_limits(self):
+        self.log.info("E04.limits: 50,000 transactions and 50 MiB of index reads")
+        node = self.nodes[0]
+        source = MiniWallet(node, tag_name="electrum-source")
+        script = CScript([OP_TRUE])
+        target_hash = script_hash(script)
+        funding = source.create_self_transfer(confirmed_only=True)["tx"]
+        funding.vout[0].scriptPubKey = script
+        self.generateblock(node, source.get_address(), [funding.serialize().hex()])
+        first_height = node.getblockcount()
+        tip = node.getblock(node.getbestblockhash())
+        block_time = tip["time"]
+        block_hash = int(tip["hash"], 16)
+        height = first_height
+        prev_txid = funding.txid_int
+
+        def append_block(transactions, coinbase_script=None):
+            nonlocal block_time, block_hash, height
+            height += 1
+            block_time += 1
+            block = create_block(block_hash, create_coinbase(height, script_pubkey=coinbase_script),
+                                 ntime=block_time, txlist=transactions)
+            block.solve()
+            assert_equal(node.submitblock(block.serialize().hex()), None)
+            block_hash = block.hash_int
+
+        def append_spends(count):
+            nonlocal prev_txid
+            txs = []
+            for _ in range(count):
+                tx = CTransaction()
+                tx.vin = [CTxIn(COutPoint(prev_txid, 0))]
+                tx.vout = [CTxOut(funding.vout[0].nValue, script)]
+                prev_txid = tx.txid_int
+                txs.append(tx)
+            # Don't add coinbase matches to the spend-chain fixture.
+            append_block(txs, source.get_output_script())
+
+        limit = 50_000
+        remaining = limit - 1
+        while remaining:
+            count = min(remaining, 12_000)
+            append_spends(count)
+            remaining -= count
+        self.wait_for_history_indexes()
+        with self.session() as (sock, stream):
+            sock.settimeout(30)
+            sock.sendall(frame(script_request("get_history", [target_hash])))
+            history = json.loads(stream.readline())["result"]
+            assert_equal(len(history), limit)
+            assert_equal(history[0], history_entry(funding.txid_hex, first_height))
+            assert_equal(history[-1], history_entry(f"{prev_txid:064x}", height))
+
+            append_spends(1)
+            self.wait_for_history_indexes()
+            for method in SCRIPT_METHODS:
+                sock.sendall(frame(script_request(method, [target_hash])))
+                assert "50000 transactions" in read_error(stream, 1, 0)
+
+            oversized = CScript(bytes([OP_TRUE]) * 900_000)
+            for _ in range(59):
+                append_block([], oversized)
+            self.wait_for_history_indexes()
+            sock.sendall(frame(script_request("get_history", [script_hash(oversized)])))
+            assert "lookup limit exceeded" in read_error(stream, 1, 0)
+
     def test_shutdown(self):
         self.log.info("E03.shutdown: close sessions with incomplete input and an unread large reply")
         with self.session() as (partial, stream), socket.socket() as slow_reader:
@@ -267,6 +504,8 @@ class ElectrumInterfaceTest(BitcoinTestFramework):
         self.test_versions()
         self.test_framing_and_errors()
         self.test_batches_and_notifications()
+        self.test_script_queries()
+        self.test_history_limits()
         self.test_shutdown()
 
 

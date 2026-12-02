@@ -7,26 +7,35 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/validation.h>
+#include <core_io.h>
 #include <crypto/hex_base.h>
 #include <dbwrapper.h>
 #include <index/txoscriptindex.h>
 #include <index/txoscriptindex_key.h>
 #include <interfaces/chain.h>
+#include <node/electrum_history.h>
+#include <node/script_history.h>
 #include <primitives/transaction.h>
+#include <rpc/protocol.h>
+#include <rpc/request.h>
+#include <rpc/server.h>
 #include <script/script.h>
 #include <streams.h>
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
 #include <uint256.h>
+#include <univalue.h>
 #include <util/byte_units.h>
 #include <util/strencodings.h>
 #include <validation.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <ios>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -129,6 +138,180 @@ BOOST_FIXTURE_TEST_CASE(txoscriptindex_initial_sync, TxoScriptIndexTest)
     BOOST_CHECK(index.Find(script_hash, -1, 95, remaining_bytes).value().empty());
     BOOST_CHECK(index.Find(script_hash, 95, 90, remaining_bytes).value().empty());
     BOOST_CHECK(index.Find(script_hash, txoscriptindex::MAX_HEIGHT + 1, std::numeric_limits<int32_t>::max(), remaining_bytes).value().empty());
+}
+
+class ScriptHistoryTest : public TestChain100Setup
+{
+public:
+    ScriptHistoryTest()
+    {
+        g_txoscriptindex = std::make_unique<TxoScriptIndex>(interfaces::MakeChain(m_node), 1_MiB, /*memory=*/true);
+    }
+
+    ~ScriptHistoryTest()
+    {
+        StopIndex(*g_txoscriptindex, m_node);
+        g_txoscriptindex.reset();
+    }
+
+    UniValue HistoryRPC(const uint256& hash, const UniValue& options = UniValue::VOBJ)
+    {
+        if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+        JSONRPCRequest request;
+        request.context = &m_node;
+        request.strMethod = "getscripthistory";
+        request.params.setArray();
+        request.params.push_back(hash.GetHex());
+        request.params.push_back(0);
+        request.params.push_back(options);
+        return tableRPC.execute(request);
+    }
+
+    void CheckRPCError(const uint256& hash, const node::ScriptHistoryError& expected)
+    {
+        BOOST_CHECK_EXCEPTION(HistoryRPC(hash), UniValue, [&](const UniValue& error) {
+            return error["code"].getInt<int>() == RPC_MISC_ERROR && error["message"].get_str() == expected.message;
+        });
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(script_history_backend_rpc_parity, ScriptHistoryTest)
+{
+    const CScript script{CScript() << OP_TRUE};
+    const auto hash{txoscriptindex::Sha256ScriptPubKey(script)};
+    const uint256 empty_hash{};
+    const node::ScriptHistoryOptions options{.script_hashes = {hash}};
+
+    BOOST_REQUIRE(g_txoscriptindex->Init());
+    g_txoscriptindex->Sync();
+    const auto empty{node::FindScriptHistory(m_node, {.script_hashes = {empty_hash}})};
+    BOOST_REQUIRE(empty);
+    const auto empty_rpc{HistoryRPC(empty_hash)};
+    BOOST_CHECK(empty->matches.empty());
+    BOOST_CHECK(empty->extra_spenders.empty());
+    BOOST_CHECK(empty->pruned_blocks.empty());
+    BOOST_CHECK_EQUAL(empty_rpc["transactions"].size(), 0);
+    BOOST_CHECK_EQUAL(empty_rpc["asof"].get_str(), empty->view.block->GetBlockHash().GetHex());
+
+    const CBlock block{CreateAndProcessBlock({}, script)};
+    const auto history{node::FindScriptHistory(m_node, options)};
+    BOOST_REQUIRE(history);
+    BOOST_REQUIRE_EQUAL(history->matches.size(), 1);
+    const auto rpc{HistoryRPC(hash)};
+    BOOST_REQUIRE_EQUAL(rpc["transactions"].size(), 1);
+    const auto& match{history->matches.front()};
+    const auto& entry{rpc["transactions"][0]};
+    BOOST_REQUIRE(match.block);
+    BOOST_CHECK_EQUAL(entry["txid"].get_str(), match.tx->GetHash().GetHex());
+    BOOST_CHECK_EQUAL(entry["hex"].get_str(), EncodeHexTx(*match.tx));
+    BOOST_CHECK_EQUAL(entry["blockhash"].get_str(), block.GetHash().GetHex());
+    BOOST_CHECK_EQUAL(entry["blockhash"].get_str(), match.block->hash.GetHex());
+    BOOST_CHECK_EQUAL(entry["height"].getInt<int>(), match.block->height);
+    BOOST_CHECK_EQUAL(entry["tx_offset"].getInt<uint32_t>(), match.block->tx_offset);
+    BOOST_REQUIRE_EQUAL(match.outputs.size(), 1);
+    const auto& output{match.outputs.front()};
+    BOOST_CHECK_EQUAL(entry["vout"][0]["n"].getInt<uint32_t>(), output.index);
+    BOOST_CHECK_EQUAL(entry["vout"][0]["value"].write(), ValueFromAmount(match.tx->vout[output.index].nValue).write());
+    BOOST_CHECK_EQUAL(entry["vout"][0]["spent"].get_bool(), output.spent);
+
+    // Leave the index synchronized through only a prefix of the active chain.
+    StopIndex(*g_txoscriptindex, m_node);
+    CreateAndProcessBlock({}, script);
+    BOOST_CHECK_LT(g_txoscriptindex->GetSummary().best_block_height, WITH_LOCK(cs_main, return m_node.chainman->ActiveHeight()));
+    const auto partial{node::FindScriptHistory(m_node, options)};
+    BOOST_REQUIRE(!partial);
+    BOOST_CHECK(partial.error().kind == node::ScriptHistoryErrorKind::UNAVAILABLE);
+    BOOST_CHECK_EQUAL(partial.error().message, "txoscriptindex is still syncing.");
+    CheckRPCError(hash, partial.error());
+}
+
+BOOST_FIXTURE_TEST_CASE(script_history_backend_rpc_budget, ScriptHistoryTest)
+{
+    BOOST_REQUIRE(g_txoscriptindex->Init());
+    // Each indexed transaction consumes its whole serialized size. An oversized
+    // coinbase script exercises the real shared budget without mempool policy.
+    const std::vector<unsigned char> padding(900'000, OP_TRUE);
+    const CScript script{padding.begin(), padding.end()};
+    const auto hash{txoscriptindex::Sha256ScriptPubKey(script)};
+    constexpr int block_count{59};
+    for (int i = 0; i < block_count; ++i) CreateAndProcessBlock({}, script);
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(cs_main, return m_node.chainman->ActiveHeight()), 100 + block_count);
+    g_txoscriptindex->Sync();
+
+    node::ScriptHistoryOptions options{.script_hashes = {hash}};
+    const auto full{node::FindScriptHistory(m_node, options)};
+    BOOST_REQUIRE(!full);
+    BOOST_CHECK(full.error().kind == node::ScriptHistoryErrorKind::LIMIT);
+    BOOST_CHECK(full.error().message.starts_with("Script history index lookup limit exceeded while scanning block"));
+    CheckRPCError(hash, full.error());
+
+    options.end_height = 101;
+    const auto narrow{node::FindScriptHistory(m_node, options)};
+    BOOST_REQUIRE(narrow);
+    BOOST_REQUIRE_EQUAL(narrow->matches.size(), 1);
+    UniValue rpc_options{UniValue::VOBJ};
+    rpc_options.pushKV("end_height", 101);
+    const auto rpc{HistoryRPC(hash, rpc_options)};
+    BOOST_REQUIRE_EQUAL(rpc["transactions"].size(), 1);
+    BOOST_CHECK_EQUAL(rpc["transactions"][0]["txid"].get_str(), narrow->matches.front().tx->GetHash().GetHex());
+}
+
+BOOST_FIXTURE_TEST_CASE(script_history_backend_rpc_reorg_during_reads, ScriptHistoryTest)
+{
+    BOOST_REQUIRE(g_txoscriptindex->Init());
+    const CScript script{CScript() << OP_TRUE};
+    const auto hash{txoscriptindex::Sha256ScriptPubKey(script)};
+    const auto block{CreateAndProcessBlock({}, script)};
+    g_txoscriptindex->Sync();
+    auto& chainman{*m_node.chainman};
+    auto* tip{WITH_LOCK(cs_main, return chainman.ActiveChain().Tip())};
+    BOOST_REQUIRE(tip);
+    BOOST_REQUIRE(tip->GetBlockHash() == block.GetHash());
+
+    // The interruption point is between the confirmed reads and the live
+    // snapshot. Disconnect and reconnect the same tip synchronously so a
+    // before/after tip-hash comparison alone cannot detect this reorg.
+    int observed_reorgs{0};
+    m_node.rpc_interruption_point = [&] {
+        BlockValidationState state;
+        BOOST_REQUIRE(chainman.ActiveChainstate().InvalidateBlock(state, tip));
+        BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveChain().Tip() == tip->pprev));
+        {
+            LOCK(cs_main);
+            chainman.ActiveChainstate().ResetBlockFailureFlags(tip);
+            chainman.RecalculateBestHeader();
+        }
+        BOOST_REQUIRE(chainman.ActiveChainstate().ActivateBestChain(state));
+        BOOST_REQUIRE(WITH_LOCK(cs_main, return chainman.ActiveChain().Tip() == tip));
+        BOOST_REQUIRE(g_txoscriptindex->BlockUntilSyncedToCurrentChain());
+        ++observed_reorgs;
+    };
+    const auto history{node::FindScriptHistory(m_node, {.script_hashes = {hash}}, m_node.rpc_interruption_point)};
+    BOOST_REQUIRE(!history);
+    BOOST_CHECK(history.error().kind == node::ScriptHistoryErrorKind::RETRY);
+    BOOST_CHECK_EQUAL(history.error().message, "Chain tip changed during the query. Retry the query.");
+    CheckRPCError(hash, history.error());
+    BOOST_CHECK_EQUAL(observed_reorgs, 2);
+    m_node.rpc_interruption_point = [] {};
+    BOOST_CHECK_EQUAL(HistoryRPC(hash)["transactions"].size(), 1);
+}
+
+BOOST_AUTO_TEST_CASE(electrum_script_history_status)
+{
+    // Published protocol transcript, also verified against pinned ElectrumX.
+    // The second and third entries share a block and are in block order.
+    const std::array<node::ElectrumHistoryEntry, 6> history{{
+        {"a6c9c361bd0bc536d6a22648efbf8f9b200e425ef6c3a7a9669dc444c532a347", 2472, std::nullopt},
+        {"9c42f84b2fcdaff676ba25d9d4941741cc0d1a01cce0c23fdc4c0b2afa38431c", 2473, std::nullopt},
+        {"770f2d4371b3fabb902dd9a103e2dd005fcd3971181078fca4a2a1d6ff127b30", 2473, std::nullopt},
+        {"80b19848aed792565ab7c5a79b7c2a00fbf985741579396ebe0ab6098e607311", 0, 200},
+        {"e02a1dadfa83b996b24175df807b271ea5d02937ef5b35c195fac1e1bdc3198f", 0, 300},
+        {"bb4c8ab438c13b89ca80d1d5bee25b0b6b7f55673f4d801998ba97db161d9e85", -1, 200},
+    }};
+    BOOST_CHECK(!node::ElectrumHistoryStatus({}));
+    const auto status{node::ElectrumHistoryStatus(history)};
+    BOOST_REQUIRE(status);
+    BOOST_CHECK_EQUAL(*status, "78e96c6562cafa71c115503b9411fdfdc595a45031e2ab76ff75162fe1b0590d");
 }
 
 BOOST_FIXTURE_TEST_CASE(txoscriptindex_collisions_and_pruned_blocks, TxoScriptIndexTest)
