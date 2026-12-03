@@ -197,8 +197,8 @@ It snapshots the checked bytes and curated notes, refreshes remote tag/canonical
 identities and paginated release inventory, then calls only
 `gh release create --draft --verify-tag`. Any existing draft/public release or
 network ambiguity fails closed; no clobber/update/deletion/replacement exists.
-Use the template from `main` when preparing a release branch. Fill in the
-`{{...}}` fields in `contrib/release/release-notes.md` in the release source
+Use the template from `main` when preparing a release branch. Replace the
+named placeholders in `contrib/release/release-notes.md` in the release source
 commit. Open with the exact Core base and what operators gain.
 Repeat the change headings as needed. Keep the package table, inherited
 changes and upgrade notes when they apply. Use absolute URLs for links in

@@ -59,6 +59,7 @@ jobs:
         env:
           SITE_REVISION: ${{ steps.roots.outputs.commit }}
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Report unchanged publication
         if: steps.inventory.outputs.changed == 'false'

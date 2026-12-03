@@ -18,8 +18,10 @@ function revisions({ siteRevision, themeRevision, base }) {
 
 // The complete normalized catalogue includes missing patches and checksum /
 // signature identities. Release edits are hashed too, without logging bodies.
-export async function publicationSnapshot({ siteRevision, themeRevision, base, rpcRelease, api = fetchReleasePage }) {
+export async function publicationSnapshot({ siteRevision, themeRevision, base, rpcRelease, token,
+    api = (page) => fetchReleasePage(page, { token }) }) {
     revisions({ siteRevision, themeRevision, base });
+    rpcRelease ??= await fetchLatestRpcRelease({ token });
     const metadata = new Map();
     const catalogue = await discoverReleases({ api: async (page) => {
         const batch = await api(page);
@@ -137,7 +139,7 @@ async function main() {
     if (command === "check" && args.length === 0) {
         const { snapshot, changed } = await checkPublication({ siteRevision: process.env.SITE_REVISION,
             themeRevision: process.env.THEME_REVISION, base: process.env.DOCS_BASE, siteUrl: process.env.PAGES_URL,
-            rpcRelease: await fetchLatestRpcRelease() });
+            token: process.env.GITHUB_TOKEN || undefined });
         if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT,
             `changed=${changed}\nfingerprint=${snapshot.fingerprint}\n`);
         console.log(`Public inventory: ${snapshot.catalogue.releases.length} supported releases, ${snapshot.catalogue.unsupportedReleases?.length ?? 0} other entries; publication ${changed ? "required" : "unchanged"}.`);

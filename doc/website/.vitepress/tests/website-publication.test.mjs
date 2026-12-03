@@ -131,12 +131,25 @@ test("added, deleted, edited, unavailable and replaced inputs invalidate the dep
     assert.equal(needsPublication(original, publicationReceipt(await snapshot([release({ assets: [] })]))), true);
 });
 
-test("check is dependency-free, refreshes every page, and reads public receipt without credentials", async (t) => {
+test("check authenticates release metadata requests and reads the deployment receipt without credentials", async (t) => {
     const { inputDir } = await directories(t);
     const expected = await snapshot();
     const calls = [];
-    const result = await checkPublication({ ...revisions, inputDir, siteUrl: "https://example.com/bitcoin-roots",
-        api: async (page) => { calls.push(page); return page === 1 ? [release()] : []; },
+    const token = "ghs_publication_test_token";
+    const metadataUrl = "https://api.github.com/repos/LuganoPlanB/bitcoin-roots/releases";
+    const latest = release({ assets: [asset("bitcoin-roots-linux-x86_64.tar.gz", { digest: revisions.rpcRelease.digest })] });
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+        assert.equal(options.headers.Authorization, `Bearer ${token}`);
+        assert.equal(options.redirect, "error");
+        calls.push(url);
+        if (url === `${metadataUrl}/latest`) return Response.json(latest);
+        if (url === `${metadataUrl}?per_page=100&page=1`) return Response.json([release(), { draft: true, body: token }]);
+        assert.equal(url, `${metadataUrl}?per_page=100&page=2`);
+        return Response.json([]);
+    });
+    const { siteRevision, themeRevision, base } = revisions;
+    const result = await checkPublication({ siteRevision, themeRevision, base, token, inputDir,
+        siteUrl: "https://example.com/bitcoin-roots",
         fetchImpl: async (url, options) => {
             assert.match(url, /^https:\/\/example.com\/bitcoin-roots\/deployment.json\?refresh=\d+$/);
             assert.equal(options.redirect, "error");
@@ -144,7 +157,7 @@ test("check is dependency-free, refreshes every page, and reads public receipt w
             assert.equal(options.headers.Authorization, undefined);
             return new Response(JSON.stringify(publicationReceipt(expected)));
         } });
-    assert.deepEqual(calls, [1, 2]);
+    assert.deepEqual(calls, [`${metadataUrl}/latest`, `${metadataUrl}?per_page=100&page=1`, `${metadataUrl}?per_page=100&page=2`]);
     assert.equal(result.changed, false);
     assert.deepEqual(JSON.parse(await readFile(join(inputDir, "publication.json"))), expected);
 });
@@ -216,6 +229,10 @@ test("workflow serializes current-main discovery through deploy, gates expensive
     assert.match(workflow, /SITE_REVISION: \$\{\{ steps\.roots\.outputs\.commit \}\}/);
     const [build, deploy] = workflow.split(/\n  deploy:/);
     assert.doesNotMatch(build, /pages: write|id-token: write/);
+    const inventory = build.split(/\n      - name: /).find((step) => step.startsWith("Check complete public inventory"));
+    assert.match(inventory, /\n          GITHUB_TOKEN: \$\{\{ github\.token \}\}/);
+    assert.equal((workflow.match(/GITHUB_TOKEN/g) ?? []).length, 1);
+    assert.equal((workflow.match(/github\.token/g) ?? []).length, 1);
     assert.match(deploy, /pages: write/);
     assert.match(deploy, /id-token: write/);
     for (const section of [build, deploy]) {
