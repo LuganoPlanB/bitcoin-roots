@@ -57,18 +57,18 @@ def create(args):
         notes.write_text(template.rstrip() + '\n\n## Authenticated origin\n\n'
                          f'Download the [release public key](https://raw.githubusercontent.com/{args.repository}/{args.tag}/'
                          'contrib/release/bitcoin-roots-release-key.asc). '
-                         'Cross-check the fingerprint on [Jaromil’s signing-key page](https://jaromil.dyne.org/).\n\n'
+                         "Cross-check the fingerprint on [Jaromil's signing-key page](https://jaromil.dyne.org/).\n\n"
                          f'Check that the primary fingerprint is `{args.fingerprint}` before importing the key.\n\n'
                          '```sh\ngpg --show-keys --with-fingerprint bitcoin-roots-release-key.asc\n```\n\n'
                          'Download `SHA512SUMS` and `SHA512SUMS.asc` from this release into the same directory.\n\n'
                          '```sh\ngpg --import bitcoin-roots-release-key.asc\n'
                          'gpg --verify SHA512SUMS.asc SHA512SUMS\n```\n\n'
                          'Confirm GPG reports a good signature from the fingerprint above. '
-                         'Then compare your package’s SHA-512 digest with its entry in `SHA512SUMS`. '
+                         "Then compare your package's SHA-512 digest with its entry in `SHA512SUMS`. "
                          'Jaromil also uses this key to sign Roots patch commits.\n\n'
                          f'[The release build](https://github.com/{args.repository}/actions/runs/{args.run_id}) '
                          f'produced {len(draft.PACKAGE_NAMES)} packages from commit `{args.commit}`. '
-                         'Each includes the project’s COPYING file. Verify the Git tag separately. '
+                         "Each includes the project's COPYING file. Verify the Git tag separately. "
                          'macOS apps use ad-hoc signatures without Developer ID signing or notarisation. '
                          'Windows executables are unsigned.\n')
         args.assets = unsigned

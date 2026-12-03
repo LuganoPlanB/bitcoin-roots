@@ -79,7 +79,7 @@ class CreateCIDraftTest(unittest.TestCase):
         self.assertIn('gpg --show-keys --with-fingerprint bitcoin-roots-release-key.asc', record['notes'])
         self.assertIn('gpg --import bitcoin-roots-release-key.asc', record['notes'])
         self.assertIn('gpg --verify SHA512SUMS.asc SHA512SUMS', record['notes'])
-        self.assertIn('compare your package’s SHA-512 digest', record['notes'])
+        self.assertIn("compare your package's SHA-512 digest", record['notes'])
         self.assertIn('Verify the Git tag separately', record['notes'])
         self.assertNotIn('The annotated Git tag is unsigned.', record['notes'])
         self.assertNotIn('The annotated Git tag is signed.', record['notes'])
